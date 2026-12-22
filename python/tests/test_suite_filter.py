@@ -1,0 +1,462 @@
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+import torch
+from torch.utils.data import DataLoader
+
+from suite_filter import DF3Core, build_erb_fb, df3_istft, df3_stft_streaming_compat, erb_widths, load_df3_from_zip, vorbis_window
+from suite_filter.dataset import (
+    BUCKET_NAMES,
+    CURRICULUM_PROBS,
+    DEV_BUCKET_COUNTS,
+    SyntheticSmokeDataset,
+    is_excluded_path,
+)
+from suite_filter.losses import SuiteFilterLoss
+from suite_filter.model import SuiteFilterV5
+from suite_filter.perceptual import GuardedPerceptualLoss, combine_projected_gradients
+from suite_filter.qat import int8_weight_error_stats
+
+DF3_ZIP = Path("/tmp/df3-eval/DeepFilterNet3.zip")
+BRUTAL_DIR = Path("/tmp/dd-raw")
+DF3_SINGLE_DIR = Path("/tmp/df3-eval/dbg_single")
+
+
+def _si_sdr_np(ref: np.ndarray, est: np.ndarray) -> float:
+    n = min(len(ref), len(est))
+    r = ref[:n].astype(np.float64) - np.mean(ref[:n])
+    e = est[:n].astype(np.float64) - np.mean(est[:n])
+    alpha = float(np.dot(e, r)) / (float(np.dot(r, r)) + 1e-12)
+    t = alpha * r
+    err = e - t
+    return float(10.0 * np.log10((float(np.dot(t, t)) + 1e-12) / (float(np.dot(err, err)) + 1e-12)))
+
+
+def test_vorbis_cola_and_stft_roundtrip():
+    win = vorbis_window(960)
+    cola_err = (win[:480].square() + win[480:].square() - 1.0).abs().max().item()
+    assert cola_err < 1e-6
+
+    rng = torch.Generator().manual_seed(7)
+    x = torch.randn(48000, generator=rng)
+    spec, orig_len = df3_stft_streaming_compat(x, window=win, extra_frames=1)
+    rec = df3_istft(spec, window=win, length=orig_len, trim_front=480)
+    assert (x - rec).abs().max().item() < 1e-5
+
+
+def test_erb_filterbank_widths_and_partition():
+    widths = erb_widths(48000, 960, 32, 2)
+    assert len(widths) == 32
+    assert int(widths.sum()) == 481
+    assert int(widths.min()) >= 2
+    fb = build_erb_fb(widths, normalized=True, inverse=False)
+    inv_fb = build_erb_fb(widths, normalized=True, inverse=True)
+    assert fb.shape == (481, 32)
+    assert inv_fb.shape == (32, 481)
+    assert torch.allclose(fb.sum(dim=0), torch.ones(32), atol=1e-6)
+    assert torch.allclose(inv_fb.sum(dim=0), torch.ones(481), atol=1e-6)
+
+
+def test_suite_filter_param_counts_and_curriculum():
+    v5 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True)
+    counts = v5.count_params()
+    assert counts["correction"] == 80576
+    assert counts["trainable"] == 80576
+    assert counts["df3"] == 2135484
+    assert counts["total"] == 2216060
+    assert v5.correction.max_recover == pytest.approx(0.20)
+    assert v5.correction.max_cplx_scale == pytest.approx(0.15)
+    assert len(BUCKET_NAMES) == 7
+    assert math.isclose(sum(p for _, p in CURRICULUM_PROBS), 1.0, abs_tol=1e-9)
+    probs = dict(CURRICULUM_PROBS)
+    assert probs["vctk_demand"] == pytest.approx(0.25)
+    assert probs["crowd"] == pytest.approx(0.22)
+    dev_counts = dict(DEV_BUCKET_COUNTS)
+    assert dev_counts["vctk_demand"] == 24
+    assert dev_counts["crowd"] == 24
+    assert sum(c for _, c in DEV_BUCKET_COUNTS) == 96
+
+
+def test_exclusions_filter_test_speakers_and_envs():
+    assert is_excluded_path(Path("/data/vctk/p232/p232_001.wav"))
+    assert is_excluded_path(Path("/data/vctk/p257/p257_099.wav"))
+    assert is_excluded_path(Path("/data/demand_48k/PCAFETER/ch01.wav"))
+    assert is_excluded_path(Path("/data/demand_48k/OOFFICE/ch01.wav"))
+    assert is_excluded_path(Path("/data/demand_48k/DLIVING/ch01.wav"))
+    assert is_excluded_path(Path("/data/demand_48k/TBUS/ch01.wav"))
+    assert is_excluded_path(Path("/data/demand_48k/SPSQUARE/ch01.wav"))
+    assert not is_excluded_path(Path("/data/vctk/p225/p225_001.wav"))
+    assert not is_excluded_path(Path("/data/demand_48k/DKITCHEN/ch01.wav"))
+
+
+@pytest.mark.skipif(not DF3_ZIP.is_file(), reason="DeepFilterNet3.zip missing")
+def test_df3_strict_load_and_brutal_parity():
+    df3 = load_df3_from_zip(DF3_ZIP, strict=True)
+    assert sum(p.numel() for p in df3.parameters()) == 2135484
+    if not (BRUTAL_DIR.is_dir() and DF3_SINGLE_DIR.is_dir()):
+        pytest.skip("Brutal reference wavs missing")
+    scores = []
+    for ref_path in sorted(DF3_SINGLE_DIR.glob("*.wav")):
+        raw_path = BRUTAL_DIR / ref_path.name
+        if not raw_path.is_file():
+            continue
+        raw, _ = sf.read(str(raw_path), dtype="float32")
+        ref, _ = sf.read(str(ref_path), dtype="float32")
+        with torch.no_grad():
+            est = df3.enhance_streaming_parity(torch.from_numpy(raw)).numpy()
+        scores.append(_si_sdr_np(ref, est))
+    assert len(scores) == 5
+    assert min(scores) >= 60.0
+
+
+@pytest.mark.skipif(not DF3_ZIP.is_file(), reason="DeepFilterNet3.zip missing")
+def test_identity_init_and_phase_relative_cplx_properties():
+    v5 = SuiteFilterV5.from_df3_zip(DF3_ZIP, freeze_backbone=True)
+    v5.eval()
+    ds = SyntheticSmokeDataset(size=4, segment_sec=1.5, seed=99)
+    noisy, clean, _ = ds[0]
+    with torch.no_grad():
+        est, aux = v5(noisy, return_aux=True)
+    id_sisdr = _si_sdr_np(aux["df3_wav"].numpy(), est.numpy())
+    assert id_sisdr >= 50.0
+
+    taper = v5.correction.w_taper
+    assert torch.allclose(taper[:80], torch.ones(80), atol=1e-6)
+    assert taper[95].item() == pytest.approx(0.0, abs=1e-6)
+    assert torch.all(taper[80:95] >= taper[81:96])
+
+    v5.train()
+    crit = SuiteFilterLoss()
+    batch_n = torch.stack([noisy, ds[1][0]])
+    batch_c = torch.stack([clean, ds[1][1]])
+    est_b, aux_b = v5(batch_n, return_aux=True)
+    loss, _ = crit(est_b, batch_c, batch_n, df3_wav=aux_b["df3_wav"])
+    loss.backward()
+    cplx_start = 2 * v5.correction.nb_erb
+    cplx_w_grad = v5.correction.corr_out.weight.grad[cplx_start:]
+    cplx_b_grad = v5.correction.corr_out.bias.grad[cplx_start:]
+    assert torch.isfinite(cplx_w_grad).all()
+    assert cplx_w_grad.abs().sum().item() > 0.0
+    assert cplx_b_grad.abs().sum().item() > 0.0
+    v5.zero_grad(set_to_none=True)
+
+    v5.eval()
+    with torch.no_grad():
+        spec_x, _ = df3_stft_streaming_compat(noisy, window=v5.df3.window, extra_frames=1)
+        spec_y, emb, _, _ = v5.df3.forward_spec(spec_x.unsqueeze(0), streaming_gru_init=True)
+        spec_x = spec_x.unsqueeze(0)
+        torch.manual_seed(5)
+        v5.correction.corr_out.weight.normal_(0.0, 0.08)
+        out1 = v5.correction(spec_x, spec_y, emb, v5.df3.erb_fb, v5.df3.erb_inv_fb)
+        out_lo = v5.correction(spec_x * 0.25, spec_y * 0.25, emb, v5.df3.erb_fb, v5.df3.erb_inv_fb) / 0.25
+        out_hi = v5.correction(spec_x * 4.0, spec_y * 4.0, emb, v5.df3.erb_fb, v5.df3.erb_inv_fb) / 4.0
+        v5.correction.corr_out.weight.zero_()
+        v5.correction.corr_out.bias[: 2 * v5.correction.nb_erb].fill_(-40.0)
+        v5.correction.corr_out.bias[cplx_start:].fill_(10.0)
+        out_cplx_only = v5.correction(spec_x, spec_y, emb, v5.df3.erb_fb, v5.df3.erb_inv_fb)
+        assert (out_cplx_only[..., 95:] - spec_y[..., 95:]).abs().max().item() < 1e-6
+
+    ref_scale = out1.abs().max().item() + 1e-12
+    assert (out1 - out_lo).abs().max().item() / ref_scale < 1e-4
+    assert (out1 - out_hi).abs().max().item() / ref_scale < 1e-4
+
+
+def test_freeze_backbone_preserves_weights_and_bn_stats():
+    v5 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True)
+    bn_before = {
+        k: v.detach().clone()
+        for k, v in v5.df3.state_dict().items()
+        if "running_mean" in k or "running_var" in k or "num_batches_tracked" in k
+    }
+    w_before = {k: v.detach().clone() for k, v in v5.df3.named_parameters()}
+    corr_before = {k: v.detach().clone() for k, v in v5.correction.named_parameters()}
+
+    v5.train()
+    assert not v5.df3.training
+    assert v5.correction.training
+
+    opt = torch.optim.AdamW([p for p in v5.parameters() if p.requires_grad], lr=1e-3)
+    crit = SuiteFilterLoss()
+    ds = SyntheticSmokeDataset(size=8, segment_sec=0.5, seed=17)
+    loader = DataLoader(ds, batch_size=4, shuffle=False)
+    for noisy, clean, _ in loader:
+        opt.zero_grad(set_to_none=True)
+        est, aux = v5(noisy, return_aux=True)
+        loss, _ = crit(est, clean, noisy, df3_wav=aux["df3_wav"])
+        loss.backward()
+        opt.step()
+
+    for k, before in bn_before.items():
+        assert torch.equal(before, v5.df3.state_dict()[k]), f"BN stat drifted: {k}"
+    for k, before in w_before.items():
+        assert torch.equal(before, dict(v5.df3.named_parameters())[k]), f"DF3 weight drifted: {k}"
+    assert any(
+        not torch.equal(before, dict(v5.correction.named_parameters())[k])
+        for k, before in corr_before.items()
+    )
+
+
+def test_unfreeze_decoders_freezes_encoder_and_updates_decoders():
+    v5 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True)
+    v5.unfreeze_decoders()
+    v5.train()
+    assert not v5.df3.enc.training
+    assert v5.df3.erb_dec.training
+    assert v5.df3.df_dec.training
+    assert v5.correction.training
+
+    enc_bn_before = {
+        k: v.detach().clone()
+        for k, v in v5.df3.enc.state_dict().items()
+        if "running_mean" in k or "running_var" in k or "num_batches_tracked" in k
+    }
+    enc_w_before = {k: v.detach().clone() for k, v in v5.df3.enc.named_parameters()}
+    erb_before = {k: v.detach().clone() for k, v in v5.df3.erb_dec.named_parameters()}
+    df_before = {k: v.detach().clone() for k, v in v5.df3.df_dec.named_parameters()}
+    corr_before = {k: v.detach().clone() for k, v in v5.correction.named_parameters()}
+
+    opt = torch.optim.AdamW([p for p in v5.parameters() if p.requires_grad], lr=5e-4)
+    crit = SuiteFilterLoss(trust_weight=0.03)
+    ds = SyntheticSmokeDataset(size=8, segment_sec=0.5, seed=29)
+    loader = DataLoader(ds, batch_size=4, shuffle=False)
+    for noisy, clean, _ in loader:
+        opt.zero_grad(set_to_none=True)
+        est, aux = v5(noisy, return_aux=True)
+        loss, _ = crit(est, clean, noisy, df3_wav=aux["df3_wav"].detach())
+        loss.backward()
+        opt.step()
+
+    for k, before in enc_bn_before.items():
+        assert torch.equal(before, v5.df3.enc.state_dict()[k]), f"Encoder BN drifted: {k}"
+    for k, before in enc_w_before.items():
+        assert torch.equal(before, dict(v5.df3.enc.named_parameters())[k]), f"Encoder weight drifted: {k}"
+    assert any(not torch.equal(before, dict(v5.df3.erb_dec.named_parameters())[k]) for k, before in erb_before.items())
+    assert any(not torch.equal(before, dict(v5.df3.df_dec.named_parameters())[k]) for k, before in df_before.items())
+    assert any(not torch.equal(before, dict(v5.correction.named_parameters())[k]) for k, before in corr_before.items())
+
+
+def test_guarded_perceptual_projection_and_mrd():
+    g_fid = [torch.tensor([3.0, 4.0]), torch.tensor([0.0, 0.0])]
+    g_perc_oppose = [torch.tensor([-6.0, -8.0]), torch.tensor([10.0, 0.0])]
+    combined, tel = combine_projected_gradients(g_fid, g_perc_oppose, max_ratio=0.15)
+    assert tel["projected"] == 1.0
+    assert tel["capped"] == 1.0
+
+    fid_norm_sq = sum((gf * gf).sum().item() for gf in g_fid)
+    fid_norm = math.sqrt(fid_norm_sq)
+    dot_comb = sum((gc * gf).sum().item() for gc, gf in zip(combined, g_fid))
+    perc_proj = [gc - gf for gc, gf in zip(combined, g_fid)]
+    perc_proj_norm = math.sqrt(sum((gp * gp).sum().item() for gp in perc_proj))
+    assert dot_comb >= fid_norm_sq - 1e-5
+    assert perc_proj_norm <= 0.15 * fid_norm + 1e-5
+
+    perc = GuardedPerceptualLoss()
+    rng = torch.Generator().manual_seed(33)
+    tgt = torch.randn(2, 24000, generator=rng) * 0.1
+    est = (tgt + 0.02 * torch.randn(2, 24000, generator=rng)).requires_grad_(True)
+    d_loss = perc.discriminator_loss(tgt, est.detach())
+    assert torch.isfinite(d_loss)
+    d_loss.backward()
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in perc.mrd.parameters())
+    perc.zero_grad(set_to_none=True)
+
+    g_loss, g_stats = perc.generator_loss(est, tgt)
+    assert torch.isfinite(g_loss)
+    assert all(math.isfinite(v) for v in g_stats.values())
+    g_loss.backward()
+    assert est.grad is not None and torch.isfinite(est.grad).all()
+    assert all(p.grad is None for p in perc.mrd.parameters())
+
+
+def test_simulated_int8_qat_forward_backward_and_restore():
+    v5 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True)
+    v5.unfreeze_decoders()
+    v5.eval()
+    keys_before = list(v5.state_dict().keys())
+    rng = torch.Generator().manual_seed(41)
+    noisy = torch.randn(2, 24000, generator=rng) * 0.1
+    clean = torch.randn(2, 24000, generator=rng) * 0.08
+    master_before = {k: v.detach().clone() for k, v in v5.named_parameters()}
+
+    with torch.no_grad():
+        fp32_out = v5(noisy)
+    v5.set_qat(True)
+    assert list(v5.state_dict().keys()) == keys_before
+    with torch.no_grad():
+        qat_out = v5(noisy)
+    assert (fp32_out - qat_out).abs().max().item() > 0.0
+    for k, before in master_before.items():
+        assert torch.equal(before, dict(v5.named_parameters())[k]), f"Master weight mutated by QAT forward: {k}"
+
+    v5.set_qat(False)
+    with v5.eval_simulated_int8(), torch.no_grad():
+        sim_out = v5(noisy)
+    assert torch.allclose(qat_out, sim_out, atol=1e-5)
+    for k, before in master_before.items():
+        assert torch.equal(before, dict(v5.named_parameters())[k]), f"Master weight not restored: {k}"
+
+    v5.set_qat(True)
+    v5.train()
+    crit = SuiteFilterLoss()
+    est, aux = v5(noisy, return_aux=True)
+    loss, _ = crit(est, clean, noisy, df3_wav=aux["df3_wav"].detach())
+    loss.backward()
+    for name, p in v5.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite QAT grad: {name}"
+    assert v5.df3.erb_dec.convt2[1].weight.grad is not None
+    assert v5.df3.df_dec.df_gru.gru.weight_ih_l0.grad is not None
+    assert v5.correction.corr_gru.weight_ih_l0.grad is not None
+    assert v5.df3.df_dec.df_skip.weight.grad is not None
+
+    w_stats = int8_weight_error_stats(v5)
+    assert w_stats["n_tensors"] > 10
+    assert w_stats["weight_sqnr_db"] > 30.0
+    v5.set_qat(False)
+
+
+def test_loss_nan_free_on_clean_noise_and_mixed_batches():
+    crit = SuiteFilterLoss(trust_weight=0.03)
+    v5 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True)
+    rng = torch.Generator().manual_seed(21)
+
+    speech = torch.randn(2, 24000, generator=rng) * 0.1
+    noise = torch.randn(2, 24000, generator=rng) * 0.08
+    zero = torch.zeros_like(noise)
+
+    batches = [
+        (speech, speech),
+        (noise, zero),
+        (torch.stack([speech[0], noise[0]]), torch.stack([speech[0], zero[0]])),
+        (speech + noise, speech),
+    ]
+    for noisy, clean in batches:
+        est, aux = v5(noisy, return_aux=True)
+        loss, stats = crit(est, clean, noisy, df3_wav=aux["df3_wav"])
+        assert torch.isfinite(loss), f"Non-finite loss: {stats}"
+        assert all(math.isfinite(v) for v in stats.values())
+        assert "resid" in stats and "trust" in stats
+        loss.backward()
+        for name, p in v5.correction.named_parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all(), f"Non-finite grad: {name}"
+        for p in v5.df3.parameters():
+            assert p.grad is None
+        v5.zero_grad(set_to_none=True)
+
+
+def test_smoke_resume_chain_poc_decoders_perceptual_qat(tmp_path: Path):
+    if not DF3_ZIP.is_file():
+        pytest.skip("DeepFilterNet3.zip missing")
+    cwd = Path(__file__).resolve().parents[1]
+    prev_ckpt: Path | None = None
+    for mode, epochs in (("poc", "2"), ("decoders", "1"), ("perceptual", "1"), ("qat", "1")):
+        out_dir = tmp_path / f"smoke_{mode}"
+        cmd = [
+            sys.executable,
+            "-m",
+            "suite_filter.train",
+            "--df3-zip",
+            str(DF3_ZIP),
+            "--out-dir",
+            str(out_dir),
+            "--mode",
+            mode,
+            "--epochs",
+            epochs,
+            "--epoch-size",
+            "8",
+            "--batch-size",
+            "4",
+            "--num-workers",
+            "0",
+            "--segment-sec",
+            "0.5",
+            "--brutal-every",
+            "0",
+            "--smoke",
+            "--no-amp",
+        ]
+        if prev_ckpt is not None:
+            cmd.extend(["--resume-weights", str(prev_ckpt)])
+        res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
+        hist_path = out_dir / "history.json"
+        best_path = out_dir / "best.pt"
+        assert hist_path.is_file(), res.stdout + res.stderr
+        assert best_path.is_file(), res.stdout + res.stderr
+        hist = json.loads(hist_path.read_text(encoding="utf-8"))
+        assert len(hist) == int(epochs)
+        assert math.isfinite(hist[-1]["train_loss"])
+        assert "delta_vbd_sisnr_db" in hist[-1]
+        if mode == "poc":
+            assert hist[-1]["train_loss"] <= hist[0]["train_loss"] + 1e-4
+        if mode == "qat":
+            qat_report_path = out_dir / "qat_report.json"
+            assert qat_report_path.is_file()
+            report = json.loads(qat_report_path.read_text(encoding="utf-8"))
+            assert math.isfinite(report["weight_stats"]["weight_sqnr_db"])
+        prev_ckpt = best_path
+
+
+@pytest.mark.skipif(not DF3_ZIP.is_file(), reason="DeepFilterNet3.zip missing")
+def test_streaming_v5_matches_offline_and_reset_exact(tmp_path: Path):
+    from suite_filter.export import export_sflt_v5, load_exported_streaming, load_v5_checkpoint
+    from suite_filter.streaming import StreamingSuiteFilterV5
+
+    ckpt_path = Path(__file__).resolve().parents[2] / "artifacts" / "v5_wiseft_c30" / "best.pt"
+    if ckpt_path.is_file():
+        v5 = load_v5_checkpoint(DF3_ZIP, ckpt_path)
+    else:
+        v5 = SuiteFilterV5.from_df3_zip(DF3_ZIP, freeze_backbone=True)
+        v5.eval()
+
+    rng = torch.Generator().manual_seed(123)
+    wav = torch.randn(480 * 48, generator=rng) * 0.15
+    with torch.no_grad():
+        offline = v5(wav).numpy()
+
+    streamer = StreamingSuiteFilterV5.from_model(v5)
+    n_frames = len(wav) // 480
+    raw_stream = np.zeros(len(wav), dtype=np.float32)
+    wav_np = wav.numpy()
+    for t in range(n_frames):
+        s = t * 480
+        raw_stream[s : s + 480] = streamer.process_frame(wav_np[s : s + 480])
+
+    latency = 3 * 480
+    assert np.max(np.abs(raw_stream[: 2 * 480])) == 0.0
+    stream_aligned = raw_stream[latency:]
+    offline_prefix = offline[: len(stream_aligned)]
+    max_err = float(np.max(np.abs(stream_aligned - offline_prefix)))
+    assert max_err < 1e-5, f"Streaming vs offline max_abs_err={max_err}"
+
+    streamer.reset()
+    raw_stream_2 = np.zeros(len(wav), dtype=np.float32)
+    for t in range(n_frames):
+        s = t * 480
+        raw_stream_2[s : s + 480] = streamer.process_frame(wav_np[s : s + 480])
+    assert float(np.max(np.abs(raw_stream - raw_stream_2))) == 0.0
+
+    bin_path = tmp_path / "model_int8.bin"
+    json_path = tmp_path / "model_int8.json"
+    meta = export_sflt_v5(v5, bin_path, json_path)
+    assert meta["gzip_bytes"] <= 3 * 1024 * 1024
+    reloaded = load_exported_streaming(bin_path)
+    q_out = reloaded.process_wav(wav_np)
+    assert q_out.shape == offline.shape
+    assert np.all(np.isfinite(q_out))
+    ref_wav = BRUTAL_DIR / "airconditioning.wav"
+    if ref_wav.is_file():
+        speech, sr = sf.read(str(ref_wav), dtype="float32")
+        speech = speech[: sr * 2]
+        with torch.no_grad():
+            speech_ref = v5(torch.from_numpy(speech)).numpy()
+        speech_q = reloaded.process_wav(speech)
+        assert _si_sdr_np(speech_ref, speech_q) >= 25.0
+

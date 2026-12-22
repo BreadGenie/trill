@@ -1,0 +1,788 @@
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::fft::{RealFft960, FREQ_BINS, N_FFT};
+use crate::math::{ln_f32, sigmoid_f32, sin_cos_f64, sin_f64, sqrt_f32, tanh_f32, PI_F64};
+use crate::simd::{
+    conv3x3_fpad1, df_convp_dw, dw_conv1x3, dw_convt1x3_s2, grouped_linear, gru_step, matvec_bias,
+    pw_conv_relu, sigmoid_inplace, silu_inplace, tanh_inplace,
+};
+use crate::weights::Weights;
+
+pub const SAMPLE_RATE: usize = 48000;
+pub const HOP_LEN: usize = 480;
+const NB_ERB: usize = 32;
+const NB_DF: usize = 96;
+const DF_ORDER: usize = 5;
+const DF_LOOKAHEAD: usize = 2;
+const CONV_CH: usize = 64;
+const EMB_DIM: usize = 512;
+const HID_DIM: usize = 256;
+const CORR_HID: usize = 64;
+const CORR_IN: usize = EMB_DIM + 3 * NB_ERB;
+const CORR_OUT: usize = 2 * NB_ERB + 2 * NB_DF;
+const WNORM: f32 = 1.0 / (N_FFT as f32);
+const TEN_OVER_LN10: f32 = 4.342944819032518;
+
+pub struct NsEngine {
+    weights: Weights,
+    fft: Box<RealFft960>,
+    window: [f32; N_FFT],
+    w_taper: [f32; NB_DF],
+    erb_init: [f32; NB_ERB],
+    unit_init: [f32; NB_DF],
+    erb_starts: [usize; NB_ERB],
+    erb_lens: [usize; NB_ERB],
+    bin_to_erb: [u8; FREQ_BINS],
+
+    prev_pcm: [f32; HOP_LEN],
+    ola_buf: [f32; HOP_LEN],
+    erb_state: [f32; NB_ERB],
+    unit_state: [f32; NB_DF],
+
+    erb_conv0_buf: Vec<f32>,
+    erb_conv0_head: usize,
+    df_conv0_buf: Vec<f32>,
+    df_conv0_head: usize,
+    df_convp_buf: Vec<f32>,
+    df_convp_head: usize,
+
+    spec_hist_re: Vec<f32>,
+    spec_hist_im: Vec<f32>,
+    spec_hist_head: usize,
+
+    enc_gru_h: [f32; HID_DIM],
+    erb_gru_h0: [f32; HID_DIM],
+    erb_gru_h1: [f32; HID_DIM],
+    df_gru_h0: [f32; HID_DIM],
+    df_gru_h1: [f32; HID_DIM],
+    corr_gru_h: [f32; CORR_HID],
+    frame_idx: usize,
+
+    stft_in: [f32; N_FFT],
+    spec_re: [f32; FREQ_BINS],
+    spec_im: [f32; FREQ_BINS],
+    time_out: [f32; N_FFT],
+
+    feat_erb: [f32; NB_ERB],
+    feat_spec: [f32; 2 * NB_DF],
+    e0: Vec<f32>,
+    e1: Vec<f32>,
+    e2: Vec<f32>,
+    e3: Vec<f32>,
+    c0: Vec<f32>,
+    c1: Vec<f32>,
+    tmp_64_96: Vec<f32>,
+    tmp_64_48: Vec<f32>,
+    tmp_64_32: Vec<f32>,
+    tmp_64_16: Vec<f32>,
+    tmp_64_8: Vec<f32>,
+    c1_t: Vec<f32>,
+    e3_t: [f32; EMB_DIM],
+    cemb: [f32; EMB_DIM],
+    emb_h: [f32; HID_DIM],
+    emb: [f32; EMB_DIM],
+    d_emb: [f32; EMB_DIM],
+    skip_sum: Vec<f32>,
+    c0p_dw: Vec<f32>,
+    c0p: Vec<f32>,
+    fout: Vec<f32>,
+    df_coefs: Vec<f32>,
+    mask_erb: [f32; NB_ERB],
+    gru_gi: Vec<f32>,
+    gru_gh: Vec<f32>,
+    gru_next: [f32; HID_DIM],
+    fskip: [f32; HID_DIM],
+
+    sy_re: [f32; FREQ_BINS],
+    sy_im: [f32; FREQ_BINS],
+    sr_re: [f32; FREQ_BINS],
+    sr_im: [f32; FREQ_BINS],
+    s_hat_re: [f32; FREQ_BINS],
+    s_hat_im: [f32; FREQ_BINS],
+    corr_in_vec: [f32; CORR_IN],
+    corr_h: [f32; CORR_HID],
+    corr_raw: [f32; CORR_OUT],
+    corr_gi: [f32; 3 * CORR_HID],
+    corr_gh: [f32; 3 * CORR_HID],
+    corr_next: [f32; CORR_HID],
+    a_erb: [f32; NB_ERB],
+    b_erb: [f32; NB_ERB],
+}
+
+impl NsEngine {
+    pub fn from_weights_bytes(bytes: &[u8]) -> Option<Self> {
+        let weights = Weights::from_bytes(bytes)?;
+        let mut window = [0.0f32; N_FFT];
+        let half = (N_FFT / 2) as f64;
+        for i in 0..N_FFT {
+            let inner = sin_f64(0.5 * PI_F64 * ((i as f64) + 0.5) / half);
+            window[i] = sin_f64(0.5 * PI_F64 * inner * inner) as f32;
+        }
+
+        let mut w_taper = [1.0f32; NB_DF];
+        let fade_len = NB_DF - 1 - 80;
+        for i in 0..=fade_len {
+            let angle = PI_F64 * (i as f64) / (fade_len as f64);
+            let (_, c) = sin_cos_f64(angle);
+            w_taper[80 + i] = (0.5 * (1.0 + c)) as f32;
+        }
+
+        let mut erb_init = [0.0f32; NB_ERB];
+        for i in 0..NB_ERB {
+            let t = (i as f32) / ((NB_ERB - 1) as f32);
+            erb_init[i] = -60.0 + (-90.0 - -60.0) * t;
+        }
+
+        let mut unit_init = [0.0f32; NB_DF];
+        for i in 0..NB_DF {
+            let t = (i as f32) / ((NB_DF - 1) as f32);
+            unit_init[i] = 0.001 + (0.0001 - 0.001) * t;
+        }
+
+        let mut erb_starts = [0usize; NB_ERB];
+        let mut erb_lens = [0usize; NB_ERB];
+        let mut bin_to_erb = [0u8; FREQ_BINS];
+        let mut cur = 0usize;
+        for b in 0..NB_ERB {
+            let w = weights.erb_widths[b] as usize;
+            erb_starts[b] = cur;
+            erb_lens[b] = w;
+            for f in cur..cur + w {
+                bin_to_erb[f] = b as u8;
+            }
+            cur += w;
+        }
+
+        let mut engine = Self {
+            weights,
+            fft: Box::new(RealFft960::new()),
+            window,
+            w_taper,
+            erb_init,
+            unit_init,
+            erb_starts,
+            erb_lens,
+            bin_to_erb,
+            prev_pcm: [0.0; HOP_LEN],
+            ola_buf: [0.0; HOP_LEN],
+            erb_state: erb_init,
+            unit_state: unit_init,
+            erb_conv0_buf: vec![0.0; 3 * NB_ERB],
+            erb_conv0_head: 2,
+            df_conv0_buf: vec![0.0; 2 * 3 * NB_DF],
+            df_conv0_head: 2,
+            df_convp_buf: vec![0.0; DF_ORDER * CONV_CH * NB_DF],
+            df_convp_head: DF_ORDER - 1,
+            spec_hist_re: vec![0.0; DF_ORDER * FREQ_BINS],
+            spec_hist_im: vec![0.0; DF_ORDER * FREQ_BINS],
+            spec_hist_head: DF_ORDER - 1,
+            enc_gru_h: [0.0; HID_DIM],
+            erb_gru_h0: [0.0; HID_DIM],
+            erb_gru_h1: [0.0; HID_DIM],
+            df_gru_h0: [0.0; HID_DIM],
+            df_gru_h1: [0.0; HID_DIM],
+            corr_gru_h: [0.0; CORR_HID],
+            frame_idx: 0,
+            stft_in: [0.0; N_FFT],
+            spec_re: [0.0; FREQ_BINS],
+            spec_im: [0.0; FREQ_BINS],
+            time_out: [0.0; N_FFT],
+            feat_erb: [0.0; NB_ERB],
+            feat_spec: [0.0; 2 * NB_DF],
+            e0: vec![0.0; CONV_CH * 32],
+            e1: vec![0.0; CONV_CH * 16],
+            e2: vec![0.0; CONV_CH * 8],
+            e3: vec![0.0; CONV_CH * 8],
+            c0: vec![0.0; CONV_CH * NB_DF],
+            c1: vec![0.0; CONV_CH * 48],
+            tmp_64_96: vec![0.0; CONV_CH * NB_DF],
+            tmp_64_48: vec![0.0; CONV_CH * 48],
+            tmp_64_32: vec![0.0; CONV_CH * 32],
+            tmp_64_16: vec![0.0; CONV_CH * 16],
+            tmp_64_8: vec![0.0; CONV_CH * 8],
+            c1_t: vec![0.0; CONV_CH * 48],
+            e3_t: [0.0; EMB_DIM],
+            cemb: [0.0; EMB_DIM],
+            emb_h: [0.0; HID_DIM],
+            emb: [0.0; EMB_DIM],
+            d_emb: [0.0; EMB_DIM],
+            skip_sum: vec![0.0; CONV_CH * 32],
+            c0p_dw: vec![0.0; 10 * NB_DF],
+            c0p: vec![0.0; 10 * NB_DF],
+            fout: vec![0.0; NB_DF * 10],
+            df_coefs: vec![0.0; NB_DF * 10],
+            mask_erb: [0.0; NB_ERB],
+            gru_gi: vec![0.0; 3 * HID_DIM],
+            gru_gh: vec![0.0; 3 * HID_DIM],
+            gru_next: [0.0; HID_DIM],
+            fskip: [0.0; HID_DIM],
+            sy_re: [0.0; FREQ_BINS],
+            sy_im: [0.0; FREQ_BINS],
+            sr_re: [0.0; FREQ_BINS],
+            sr_im: [0.0; FREQ_BINS],
+            s_hat_re: [0.0; FREQ_BINS],
+            s_hat_im: [0.0; FREQ_BINS],
+            corr_in_vec: [0.0; CORR_IN],
+            corr_h: [0.0; CORR_HID],
+            corr_raw: [0.0; CORR_OUT],
+            corr_gi: [0.0; 3 * CORR_HID],
+            corr_gh: [0.0; 3 * CORR_HID],
+            corr_next: [0.0; CORR_HID],
+            a_erb: [0.0; NB_ERB],
+            b_erb: [0.0; NB_ERB],
+        };
+        engine.reset();
+        Some(engine)
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_pcm = [0.0; HOP_LEN];
+        self.ola_buf = [0.0; HOP_LEN];
+        self.erb_state = self.erb_init;
+        self.unit_state = self.unit_init;
+        self.erb_conv0_buf.fill(0.0);
+        self.erb_conv0_head = 2;
+        self.df_conv0_buf.fill(0.0);
+        self.df_conv0_head = 2;
+        self.df_convp_buf.fill(0.0);
+        self.df_convp_head = DF_ORDER - 1;
+        self.spec_hist_re.fill(0.0);
+        self.spec_hist_im.fill(0.0);
+        self.spec_hist_head = DF_ORDER - 1;
+        self.enc_gru_h = [0.0; HID_DIM];
+        self.erb_gru_h0 = [0.0; HID_DIM];
+        self.erb_gru_h1 = [0.0; HID_DIM];
+        self.df_gru_h0 = [0.0; HID_DIM];
+        self.df_gru_h1 = [0.0; HID_DIM];
+        self.corr_gru_h = [0.0; CORR_HID];
+        self.frame_idx = 0;
+    }
+
+    pub fn process_frame(&mut self, input: &[f32; HOP_LEN], output: &mut [f32; HOP_LEN]) {
+        for i in 0..HOP_LEN {
+            self.stft_in[i] = self.prev_pcm[i] * self.window[i];
+            self.stft_in[HOP_LEN + i] = input[i] * self.window[HOP_LEN + i];
+        }
+        self.prev_pcm.copy_from_slice(input);
+
+        self.fft.rfft(&self.stft_in, &mut self.spec_re, &mut self.spec_im);
+        for f in 0..FREQ_BINS {
+            self.spec_re[f] *= WNORM;
+            self.spec_im[f] *= WNORM;
+        }
+
+        self.spec_hist_head = (self.spec_hist_head + 1) % DF_ORDER;
+        let sh_off = self.spec_hist_head * FREQ_BINS;
+        self.spec_hist_re[sh_off..sh_off + FREQ_BINS].copy_from_slice(&self.spec_re);
+        self.spec_hist_im[sh_off..sh_off + FREQ_BINS].copy_from_slice(&self.spec_im);
+
+        let alpha = self.weights.cfg.norm_alpha;
+        let one_minus_alpha = 1.0 - alpha;
+
+        for b in 0..NB_ERB {
+            let s = self.erb_starts[b];
+            let l = self.erb_lens[b];
+            let mut sum_p = 0.0f32;
+            for f in s..s + l {
+                let re = self.spec_re[f];
+                let im = self.spec_im[f];
+                sum_p += re * re + im * im;
+            }
+            let e = sum_p / (l as f32);
+            let db = ln_f32(e + 1e-10) * TEN_OVER_LN10;
+            let st = db * one_minus_alpha + self.erb_state[b] * alpha;
+            self.erb_state[b] = st;
+            self.feat_erb[b] = (db - st) * (1.0 / 40.0);
+        }
+
+        for f in 0..NB_DF {
+            let re = self.spec_re[f];
+            let im = self.spec_im[f];
+            let mag = sqrt_f32(re * re + im * im);
+            let st = mag * one_minus_alpha + self.unit_state[f] * alpha;
+            self.unit_state[f] = st;
+            let d = sqrt_f32(st);
+            let denom = if d < 1e-12 { 1e-12 } else { d };
+            self.feat_spec[f] = re / denom;
+            self.feat_spec[NB_DF + f] = im / denom;
+        }
+
+        let w = &self.weights;
+
+        self.erb_conv0_head = (self.erb_conv0_head + 1) % 3;
+        self.erb_conv0_buf[self.erb_conv0_head * NB_ERB..(self.erb_conv0_head + 1) * NB_ERB]
+            .copy_from_slice(&self.feat_erb);
+        let t_slots = [
+            (self.erb_conv0_head + 1) % 3,
+            (self.erb_conv0_head + 2) % 3,
+            self.erb_conv0_head,
+        ];
+        conv3x3_fpad1(
+            &mut self.e0,
+            &self.erb_conv0_buf,
+            &w.enc_erb_conv0_w,
+            Some(&w.enc_erb_conv0_b),
+            t_slots,
+            CONV_CH,
+            1,
+            NB_ERB,
+            true,
+        );
+
+        dw_conv1x3(&mut self.tmp_64_16, &self.e0, &w.enc_erb_conv1.dw, CONV_CH, 32, 2);
+        pw_conv_relu(
+            &mut self.e1,
+            &self.tmp_64_16,
+            &w.enc_erb_conv1.pw,
+            &w.enc_erb_conv1.bias,
+            CONV_CH,
+            CONV_CH,
+            16,
+        );
+
+        dw_conv1x3(&mut self.tmp_64_8, &self.e1, &w.enc_erb_conv2.dw, CONV_CH, 16, 2);
+        pw_conv_relu(
+            &mut self.e2,
+            &self.tmp_64_8,
+            &w.enc_erb_conv2.pw,
+            &w.enc_erb_conv2.bias,
+            CONV_CH,
+            CONV_CH,
+            8,
+        );
+
+        dw_conv1x3(&mut self.tmp_64_8, &self.e2, &w.enc_erb_conv3.dw, CONV_CH, 8, 1);
+        pw_conv_relu(
+            &mut self.e3,
+            &self.tmp_64_8,
+            &w.enc_erb_conv3.pw,
+            &w.enc_erb_conv3.bias,
+            CONV_CH,
+            CONV_CH,
+            8,
+        );
+
+        self.df_conv0_head = (self.df_conv0_head + 1) % 3;
+        let d_off = self.df_conv0_head * NB_DF;
+        self.df_conv0_buf[d_off..d_off + NB_DF].copy_from_slice(&self.feat_spec[..NB_DF]);
+        let d1_off = (3 + self.df_conv0_head) * NB_DF;
+        self.df_conv0_buf[d1_off..d1_off + NB_DF].copy_from_slice(&self.feat_spec[NB_DF..]);
+        let dt_slots = [
+            (self.df_conv0_head + 1) % 3,
+            (self.df_conv0_head + 2) % 3,
+            self.df_conv0_head,
+        ];
+        conv3x3_fpad1(
+            &mut self.tmp_64_96,
+            &self.df_conv0_buf,
+            &w.enc_df_conv0.dw,
+            None,
+            dt_slots,
+            CONV_CH,
+            2,
+            NB_DF,
+            false,
+        );
+        pw_conv_relu(
+            &mut self.c0,
+            &self.tmp_64_96,
+            &w.enc_df_conv0.pw,
+            &w.enc_df_conv0.bias,
+            CONV_CH,
+            CONV_CH,
+            NB_DF,
+        );
+
+        dw_conv1x3(&mut self.tmp_64_48, &self.c0, &w.enc_df_conv1.dw, CONV_CH, NB_DF, 2);
+        pw_conv_relu(
+            &mut self.c1,
+            &self.tmp_64_48,
+            &w.enc_df_conv1.pw,
+            &w.enc_df_conv1.bias,
+            CONV_CH,
+            CONV_CH,
+            48,
+        );
+
+        for f in 0..48 {
+            for c in 0..CONV_CH {
+                self.c1_t[f * CONV_CH + c] = self.c1[c * 48 + f];
+            }
+        }
+        grouped_linear(&mut self.cemb, &w.enc_df_fc_emb_w, &self.c1_t, 32, 96, 16, true);
+
+        for f in 0..8 {
+            for c in 0..CONV_CH {
+                self.e3_t[f * CONV_CH + c] = self.e3[c * 8 + f] + self.cemb[f * CONV_CH + c];
+            }
+        }
+        grouped_linear(&mut self.emb_h, &w.enc_emb_gru_in_w, &self.e3_t, 16, 32, 16, true);
+        gru_step(
+            &self.emb_h,
+            &self.enc_gru_h,
+            &w.enc_emb_gru.w_ih,
+            &w.enc_emb_gru.w_hh,
+            &w.enc_emb_gru.b_ih,
+            &w.enc_emb_gru.b_hh,
+            HID_DIM,
+            HID_DIM,
+            &mut self.gru_gi,
+            &mut self.gru_gh,
+            &mut self.gru_next,
+        );
+        self.enc_gru_h = self.gru_next;
+        grouped_linear(&mut self.emb, &w.enc_emb_gru_out_w, &self.enc_gru_h, 16, 16, 32, true);
+
+        grouped_linear(&mut self.emb_h, &w.erb_dec_gru_in_w, &self.emb, 16, 32, 16, true);
+        gru_step(
+            &self.emb_h,
+            &self.erb_gru_h0,
+            &w.erb_dec_gru0.w_ih,
+            &w.erb_dec_gru0.w_hh,
+            &w.erb_dec_gru0.b_ih,
+            &w.erb_dec_gru0.b_hh,
+            HID_DIM,
+            HID_DIM,
+            &mut self.gru_gi,
+            &mut self.gru_gh,
+            &mut self.gru_next,
+        );
+        self.erb_gru_h0 = self.gru_next;
+        gru_step(
+            &self.erb_gru_h0,
+            &self.erb_gru_h1,
+            &w.erb_dec_gru1.w_ih,
+            &w.erb_dec_gru1.w_hh,
+            &w.erb_dec_gru1.b_ih,
+            &w.erb_dec_gru1.b_hh,
+            HID_DIM,
+            HID_DIM,
+            &mut self.gru_gi,
+            &mut self.gru_gh,
+            &mut self.gru_next,
+        );
+        self.erb_gru_h1 = self.gru_next;
+        grouped_linear(&mut self.d_emb, &w.erb_dec_gru_out_w, &self.erb_gru_h1, 16, 16, 32, true);
+
+        for c in 0..CONV_CH {
+            let sw = w.erb_dec_conv3p_w[c];
+            let sb = w.erb_dec_conv3p_b[c];
+            for f in 0..8 {
+                let p = self.e3[c * 8 + f] * sw + sb;
+                let pr = if p > 0.0 { p } else { 0.0 };
+                self.skip_sum[c * 8 + f] = pr + self.d_emb[f * CONV_CH + c];
+            }
+        }
+        dw_conv1x3(
+            &mut self.tmp_64_8,
+            &self.skip_sum[..CONV_CH * 8],
+            &w.erb_dec_convt3.dw,
+            CONV_CH,
+            8,
+            1,
+        );
+        pw_conv_relu(
+            &mut self.skip_sum[..CONV_CH * 8],
+            &self.tmp_64_8,
+            &w.erb_dec_convt3.pw,
+            &w.erb_dec_convt3.bias,
+            CONV_CH,
+            CONV_CH,
+            8,
+        );
+
+        for c in 0..CONV_CH {
+            let sw = w.erb_dec_conv2p_w[c];
+            let sb = w.erb_dec_conv2p_b[c];
+            for f in 0..8 {
+                let p = self.e2[c * 8 + f] * sw + sb;
+                let pr = if p > 0.0 { p } else { 0.0 };
+                self.skip_sum[c * 8 + f] += pr;
+            }
+        }
+        dw_convt1x3_s2(&mut self.tmp_64_16, &self.skip_sum[..CONV_CH * 8], &w.erb_dec_convt2.dw, CONV_CH, 8);
+        pw_conv_relu(
+            &mut self.skip_sum[..CONV_CH * 16],
+            &self.tmp_64_16,
+            &w.erb_dec_convt2.pw,
+            &w.erb_dec_convt2.bias,
+            CONV_CH,
+            CONV_CH,
+            16,
+        );
+
+        for c in 0..CONV_CH {
+            let sw = w.erb_dec_conv1p_w[c];
+            let sb = w.erb_dec_conv1p_b[c];
+            for f in 0..16 {
+                let p = self.e1[c * 16 + f] * sw + sb;
+                let pr = if p > 0.0 { p } else { 0.0 };
+                self.skip_sum[c * 16 + f] += pr;
+            }
+        }
+        dw_convt1x3_s2(&mut self.tmp_64_32, &self.skip_sum[..CONV_CH * 16], &w.erb_dec_convt1.dw, CONV_CH, 16);
+        pw_conv_relu(
+            &mut self.skip_sum[..CONV_CH * 32],
+            &self.tmp_64_32,
+            &w.erb_dec_convt1.pw,
+            &w.erb_dec_convt1.bias,
+            CONV_CH,
+            CONV_CH,
+            32,
+        );
+
+        for c in 0..CONV_CH {
+            let sw = w.erb_dec_conv0p_w[c];
+            let sb = w.erb_dec_conv0p_b[c];
+            for f in 0..32 {
+                let p = self.e0[c * 32 + f] * sw + sb;
+                let pr = if p > 0.0 { p } else { 0.0 };
+                self.skip_sum[c * 32 + f] += pr;
+            }
+        }
+        let m_bias = w.erb_dec_conv0_out_b[0];
+        for f in 0..32 {
+            let mut s = m_bias;
+            for c in 0..CONV_CH {
+                let wb = c * 3;
+                let xb = c * 32;
+                if f > 0 {
+                    s += w.erb_dec_conv0_out_w[wb] * self.skip_sum[xb + f - 1];
+                }
+                s += w.erb_dec_conv0_out_w[wb + 1] * self.skip_sum[xb + f];
+                if f + 1 < 32 {
+                    s += w.erb_dec_conv0_out_w[wb + 2] * self.skip_sum[xb + f + 1];
+                }
+            }
+            self.mask_erb[f] = s;
+        }
+        sigmoid_inplace(&mut self.mask_erb);
+
+        self.df_convp_head = (self.df_convp_head + 1) % DF_ORDER;
+        let cp_dst = self.df_convp_head * CONV_CH * NB_DF;
+        self.df_convp_buf[cp_dst..cp_dst + CONV_CH * NB_DF].copy_from_slice(&self.c0);
+        let cp_t = [
+            (self.df_convp_head + 1) % DF_ORDER,
+            (self.df_convp_head + 2) % DF_ORDER,
+            (self.df_convp_head + 3) % DF_ORDER,
+            (self.df_convp_head + 4) % DF_ORDER,
+            self.df_convp_head,
+        ];
+        df_convp_dw(
+            &mut self.c0p_dw,
+            &self.df_convp_buf,
+            &w.df_dec_convp.dw,
+            cp_t,
+            CONV_CH,
+            NB_DF,
+        );
+        pw_conv_relu(
+            &mut self.c0p,
+            &self.c0p_dw,
+            &w.df_dec_convp.pw,
+            &w.df_dec_convp.bias,
+            10,
+            10,
+            NB_DF,
+        );
+
+        grouped_linear(&mut self.emb_h, &w.df_dec_gru_in_w, &self.emb, 8, 64, 32, true);
+        gru_step(
+            &self.emb_h,
+            &self.df_gru_h0,
+            &w.df_dec_gru0.w_ih,
+            &w.df_dec_gru0.w_hh,
+            &w.df_dec_gru0.b_ih,
+            &w.df_dec_gru0.b_hh,
+            HID_DIM,
+            HID_DIM,
+            &mut self.gru_gi,
+            &mut self.gru_gh,
+            &mut self.gru_next,
+        );
+        self.df_gru_h0 = self.gru_next;
+        gru_step(
+            &self.df_gru_h0,
+            &self.df_gru_h1,
+            &w.df_dec_gru1.w_ih,
+            &w.df_dec_gru1.w_hh,
+            &w.df_dec_gru1.b_ih,
+            &w.df_dec_gru1.b_hh,
+            HID_DIM,
+            HID_DIM,
+            &mut self.gru_gi,
+            &mut self.gru_gh,
+            &mut self.gru_next,
+        );
+        self.df_gru_h1 = self.gru_next;
+
+        grouped_linear(&mut self.fskip, &w.df_dec_skip_w, &self.emb, 16, 32, 16, false);
+        for i in 0..HID_DIM {
+            self.fskip[i] += self.df_gru_h1[i];
+        }
+        grouped_linear(&mut self.fout, &w.df_dec_out_w, &self.fskip, 16, 16, 60, false);
+        tanh_inplace(&mut self.fout);
+        for f in 0..NB_DF {
+            for k in 0..10 {
+                self.df_coefs[f * 10 + k] = self.fout[f * 10 + k] + self.c0p[k * NB_DF + f];
+            }
+        }
+
+        let t = self.frame_idx;
+        self.frame_idx += 1;
+        if t < DF_LOOKAHEAD {
+            output.fill(0.0);
+            return;
+        }
+
+        let cur_slot = (self.spec_hist_head + 1 + (DF_ORDER - 1 - DF_LOOKAHEAD)) % DF_ORDER;
+        let cur_off = cur_slot * FREQ_BINS;
+
+        for f in 0..FREQ_BINS {
+            let m = self.mask_erb[self.bin_to_erb[f] as usize];
+            self.sy_re[f] = self.spec_hist_re[cur_off + f] * m;
+            self.sy_im[f] = self.spec_hist_im[cur_off + f] * m;
+        }
+
+        let sh_slots = [
+            ((self.spec_hist_head + 1) % DF_ORDER) * FREQ_BINS,
+            ((self.spec_hist_head + 2) % DF_ORDER) * FREQ_BINS,
+            ((self.spec_hist_head + 3) % DF_ORDER) * FREQ_BINS,
+            ((self.spec_hist_head + 4) % DF_ORDER) * FREQ_BINS,
+            self.spec_hist_head * FREQ_BINS,
+        ];
+        for f in 0..NB_DF {
+            let mut ar = 0.0f32;
+            let mut ai = 0.0f32;
+            let cb = f * 10;
+            for n in 0..DF_ORDER {
+                let so = sh_slots[n] + f;
+                let sr = self.spec_hist_re[so];
+                let si = self.spec_hist_im[so];
+                let cr = self.df_coefs[cb + 2 * n];
+                let ci = self.df_coefs[cb + 2 * n + 1];
+                ar += sr * cr - si * ci;
+                ai += sr * ci + si * cr;
+            }
+            self.sy_re[f] = ar;
+            self.sy_im[f] = ai;
+        }
+
+        for f in 0..FREQ_BINS {
+            self.sr_re[f] = self.spec_hist_re[cur_off + f] - self.sy_re[f];
+            self.sr_im[f] = self.spec_hist_im[cur_off + f] - self.sy_im[f];
+        }
+
+        let mut ex = [0.0f32; NB_ERB];
+        let mut ey = [0.0f32; NB_ERB];
+        let mut er = [0.0f32; NB_ERB];
+        let mut mean_ex = 0.0f32;
+        for b in 0..NB_ERB {
+            let s = self.erb_starts[b];
+            let l = self.erb_lens[b];
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            let mut sr = 0.0f32;
+            for f in s..s + l {
+                let xr = self.spec_hist_re[cur_off + f];
+                let xi = self.spec_hist_im[cur_off + f];
+                let yr = self.sy_re[f];
+                let yi = self.sy_im[f];
+                let rr = self.sr_re[f];
+                let ri = self.sr_im[f];
+                sx += xr * xr + xi * xi;
+                sy += yr * yr + yi * yi;
+                sr += rr * rr + ri * ri;
+            }
+            let inv_l = 1.0 / (l as f32);
+            ex[b] = sx * inv_l;
+            ey[b] = sy * inv_l;
+            er[b] = sr * inv_l;
+            mean_ex += ex[b];
+        }
+        mean_ex /= NB_ERB as f32;
+        let eps_t = (mean_ex * 1e-8).max(1e-20);
+
+        self.corr_in_vec[..EMB_DIM].copy_from_slice(&self.emb);
+        let mut log_ex = [0.0f32; NB_ERB];
+        let mut mean_log_ex = 0.0f32;
+        for b in 0..NB_ERB {
+            let fy = ln_f32((ey[b] + eps_t) / (ex[b] + eps_t)).clamp(-6.0, 2.0);
+            let fr = ln_f32((er[b] + eps_t) / (ex[b] + eps_t)).clamp(-6.0, 2.0);
+            let lex = ln_f32(ex[b] + eps_t);
+            self.corr_in_vec[EMB_DIM + b] = fy;
+            self.corr_in_vec[EMB_DIM + NB_ERB + b] = fr;
+            log_ex[b] = lex;
+            mean_log_ex += lex;
+        }
+        mean_log_ex /= NB_ERB as f32;
+        for b in 0..NB_ERB {
+            self.corr_in_vec[EMB_DIM + 2 * NB_ERB + b] = (log_ex[b] - mean_log_ex).clamp(-6.0, 6.0);
+        }
+
+        matvec_bias(
+            &mut self.corr_h,
+            &w.corr_in.weight,
+            &self.corr_in_vec,
+            &w.corr_in.bias,
+            CORR_HID,
+            CORR_IN,
+        );
+        silu_inplace(&mut self.corr_h);
+        gru_step(
+            &self.corr_h,
+            &self.corr_gru_h,
+            &w.corr_gru.w_ih,
+            &w.corr_gru.w_hh,
+            &w.corr_gru.b_ih,
+            &w.corr_gru.b_hh,
+            CORR_HID,
+            CORR_HID,
+            &mut self.corr_gi,
+            &mut self.corr_gh,
+            &mut self.corr_next,
+        );
+        self.corr_gru_h = self.corr_next;
+        matvec_bias(
+            &mut self.corr_raw,
+            &w.corr_out.weight,
+            &self.corr_gru_h,
+            &w.corr_out.bias,
+            CORR_OUT,
+            CORR_HID,
+        );
+
+        for b in 0..NB_ERB {
+            let a = 0.75 * sigmoid_f32(self.corr_raw[b]);
+            let bb = 0.20 * sigmoid_f32(self.corr_raw[NB_ERB + b]) * (1.0 - a);
+            self.a_erb[b] = a;
+            self.b_erb[b] = bb;
+        }
+
+        for f in 0..FREQ_BINS {
+            let b = self.bin_to_erb[f] as usize;
+            let one_minus_a = 1.0 - self.a_erb[b];
+            let bb = self.b_erb[b];
+            self.s_hat_re[f] = one_minus_a * self.sy_re[f] + bb * self.sr_re[f];
+            self.s_hat_im[f] = one_minus_a * self.sy_im[f] + bb * self.sr_im[f];
+        }
+
+        for f in 0..NB_DF {
+            let dr = 0.15 * tanh_f32(self.corr_raw[2 * NB_ERB + 2 * f]);
+            let di = 0.15 * tanh_f32(self.corr_raw[2 * NB_ERB + 2 * f + 1]);
+            let tp = self.w_taper[f];
+            let yr = self.sy_re[f];
+            let yi = self.sy_im[f];
+            self.s_hat_re[f] += (dr * yr - di * yi) * tp;
+            self.s_hat_im[f] += (dr * yi + di * yr) * tp;
+        }
+
+        self.fft.irfft_unscaled(&self.s_hat_re, &self.s_hat_im, &mut self.time_out);
+        for i in 0..HOP_LEN {
+            output[i] = self.ola_buf[i] + self.time_out[i] * self.window[i];
+            self.ola_buf[i] = self.time_out[HOP_LEN + i] * self.window[HOP_LEN + i];
+        }
+    }
+}

@@ -1,0 +1,533 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  TRILL_ASSET_FILES,
+  TRILL_PROCESSOR_NAME,
+  type AudioWorkletCapableContext,
+  supportsWasmSimd,
+} from './index'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const ASSETS_DIR = resolve(HERE, '../assets')
+const GOLDEN_PATH = '/tmp/ns-golden-v5/golden_vectors.bin'
+
+const wasmPayload = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
+const weightsPayload = new Uint8Array([1, 2, 3, 4, 5, 6])
+
+class FakeMessagePort {
+  posted: unknown[] = []
+  started = false
+  private listeners = new Map<string, Set<(event: MessageEvent) => void>>()
+
+  addEventListener(type: string, listener: (event: MessageEvent) => void) {
+    const set = this.listeners.get(type) ?? new Set()
+    set.add(listener)
+    this.listeners.set(type, set)
+  }
+
+  removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+    this.listeners.get(type)?.delete(listener)
+  }
+
+  start() {
+    this.started = true
+  }
+
+  postMessage(message: unknown) {
+    this.posted.push(message)
+  }
+
+  emitMessage(data: unknown) {
+    const event = new MessageEvent('message', { data })
+    for (const listener of this.listeners.get('message') ?? []) {
+      listener(event)
+    }
+  }
+}
+
+class FakeAudioWorkletNode {
+  static instances: FakeAudioWorkletNode[] = []
+  port = new FakeMessagePort()
+  disconnected = false
+  connectedTo: unknown[] = []
+  private listeners = new Map<string, Set<() => void>>()
+
+  constructor(
+    public context: BaseAudioContext,
+    public name: string,
+    public options: AudioWorkletNodeOptions,
+  ) {
+    FakeAudioWorkletNode.instances.push(this)
+  }
+
+  addEventListener(type: string, listener: () => void) {
+    const set = this.listeners.get(type) ?? new Set()
+    set.add(listener)
+    this.listeners.set(type, set)
+  }
+
+  removeEventListener(type: string, listener: () => void) {
+    this.listeners.get(type)?.delete(listener)
+  }
+
+  emitError() {
+    for (const listener of this.listeners.get('processorerror') ?? []) {
+      listener()
+    }
+  }
+
+  connect(target: unknown) {
+    this.connectedTo.push(target)
+    return target
+  }
+
+  disconnect() {
+    this.disconnected = true
+  }
+}
+
+function makeContext() {
+  const addModule = vi.fn(async () => {})
+  const context = {
+    audioWorklet: { addModule },
+  } as unknown as AudioWorkletCapableContext
+  return { context, addModule }
+}
+
+function makeStreamContext() {
+  const addModule = vi.fn(async () => {})
+  const sourceDisconnect = vi.fn()
+  const sourceConnect = vi.fn()
+  const destinationDisconnect = vi.fn()
+  const destinationStream = { id: 'trill-output-stream' } as unknown as MediaStream
+  const close = vi.fn(async () => {})
+  const context = {
+    audioWorklet: { addModule },
+    createMediaStreamSource: vi.fn(() => ({
+      connect: sourceConnect,
+      disconnect: sourceDisconnect,
+    })),
+    createMediaStreamDestination: vi.fn(() => ({
+      stream: destinationStream,
+      disconnect: destinationDisconnect,
+    })),
+    close,
+  } as unknown as AudioContext
+  return {
+    context,
+    addModule,
+    sourceConnect,
+    sourceDisconnect,
+    destinationDisconnect,
+    destinationStream,
+    close,
+  }
+}
+
+function responseFor(bytes: Uint8Array, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    arrayBuffer: async () => bytes.slice().buffer,
+  } as unknown as Response
+}
+
+async function loadSdk() {
+  vi.resetModules()
+  return import('./index')
+}
+
+interface WorkletProcessorInstance {
+  port: {
+    onmessage: ((event: { data: unknown }) => void) | null
+    postMessage(message: unknown): void
+  }
+  process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean
+}
+
+function loadProcessorInVm(sampleRateValue: number) {
+  const processorSource = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.worklet), 'utf8')
+  const registered = new Map<string, new (options?: unknown) => WorkletProcessorInstance>()
+  const messages: unknown[] = []
+
+  class MockAudioWorkletProcessor {
+    port = {
+      onmessage: null as ((event: { data: unknown }) => void) | null,
+      postMessage(message: unknown) {
+        messages.push(message)
+      },
+    }
+  }
+
+  vm.runInNewContext(processorSource, {
+    AudioWorkletProcessor: MockAudioWorkletProcessor,
+    registerProcessor(name: string, ctor: new (options?: unknown) => WorkletProcessorInstance) {
+      registered.set(name, ctor)
+    },
+    sampleRate: sampleRateValue,
+    WebAssembly,
+    Uint8Array,
+    Float32Array,
+    ArrayBuffer,
+  })
+
+  const ProcessorCtor = registered.get(TRILL_PROCESSOR_NAME)
+  if (!ProcessorCtor) {
+    throw new Error(`Processor ${TRILL_PROCESSOR_NAME} was not registered`)
+  }
+  return { ProcessorCtor, messages }
+}
+
+async function waitForProcessorEvent(messages: unknown[], count = 1): Promise<Record<string, unknown>> {
+  for (let i = 0; i < 200; i += 1) {
+    if (messages.length >= count) {
+      return messages[count - 1] as Record<string, unknown>
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 5))
+  }
+  throw new Error('Timed out waiting for processor message')
+}
+
+function readGolden(path: string) {
+  const buf = readFileSync(path)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  const magic = buf.subarray(0, 4).toString('ascii')
+  if (magic !== 'ERGV') throw new Error(`Invalid golden magic: ${magic}`)
+  const version = view.getUint32(4, true)
+  if (version !== 5) throw new Error(`Unsupported golden version: ${version}`)
+  const numFrames = view.getUint32(8, true)
+  const hopLen = view.getUint32(12, true)
+  const sampleRate = view.getUint32(16, true)
+  const nPcm = numFrames * hopLen
+  const readF32 = (byteOffset: number, count: number) => {
+    const out = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) {
+      out[i] = view.getFloat32(byteOffset + i * 4, true)
+    }
+    return out
+  }
+  const inputPcm = readF32(24, nPcm)
+  const outPcm = readF32(24 + nPcm * 4, nPcm)
+  return { numFrames, hopLen, sampleRate, inputPcm, outPcm }
+}
+
+function runThroughBlocks(processor: WorkletProcessorInstance, inputPcm: Float32Array): Float32Array {
+  const blockSize = 128
+  const output = new Float32Array(inputPcm.length)
+  const inBlock = new Float32Array(blockSize)
+  const outBlock = new Float32Array(blockSize)
+  for (let off = 0; off < inputPcm.length; off += blockSize) {
+    inBlock.fill(0)
+    const len = Math.min(blockSize, inputPcm.length - off)
+    inBlock.set(inputPcm.subarray(off, off + len))
+    outBlock.fill(0)
+    const keepAlive = processor.process([[inBlock]], [[outBlock]])
+    expect(keepAlive).toBe(true)
+    output.set(outBlock.subarray(0, len), off)
+  }
+  return output
+}
+
+function maxAbsErr(a: Float32Array, b: Float32Array): number {
+  let maxErr = 0
+  for (let i = 0; i < a.length; i += 1) {
+    const d = Math.abs(a[i] - b[i])
+    if (d > maxErr) maxErr = d
+  }
+  return maxErr
+}
+
+beforeEach(() => {
+  FakeAudioWorkletNode.instances = []
+  vi.stubGlobal('AudioWorkletNode', FakeAudioWorkletNode)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('supportsWasmSimd', () => {
+  it('returns true when WebAssembly.validate accepts SIMD probe', () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    expect(supportsWasmSimd()).toBe(true)
+  })
+
+  it('returns false when WebAssembly.validate rejects SIMD probe', () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(false)
+    expect(supportsWasmSimd()).toBe(false)
+  })
+})
+
+describe('createTrillWorklet', () => {
+  it('selects SIMD WASM, clones buffers, caches fetches, and supports reset/dispose', async () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    const fetchMock = vi.fn(async (url: string) =>
+      url.endsWith('.wasm') ? responseFor(wasmPayload) : responseFor(weightsPayload),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { createTrillWorklet } = await loadSdk()
+    const { context, addModule } = makeContext()
+
+    const first = await createTrillWorklet(context, {
+      baseUrl: '/static/trill/',
+      bypassUntilReady: false,
+    })
+    expect(first.processorName).toBe(TRILL_PROCESSOR_NAME)
+    expect(first.moduleUrl).toBe('/static/trill/trill-worklet-processor.js')
+    expect(addModule).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls.map((call) => call[0]).sort()).toEqual([
+      '/static/trill/trill_simd.wasm',
+      '/static/trill/trill_v5.sflt',
+    ])
+
+    const node1 = FakeAudioWorkletNode.instances[0]
+    expect(node1.name).toBe(TRILL_PROCESSOR_NAME)
+    expect(node1.port.started).toBe(true)
+    expect(node1.options.processorOptions.bypassUntilReady).toBe(false)
+    expect(new Uint8Array(node1.options.processorOptions.wasmBytes)).toEqual(wasmPayload)
+    expect(new Uint8Array(node1.options.processorOptions.weightsBytes)).toEqual(weightsPayload)
+
+    node1.port.emitMessage({
+      type: 'ready',
+      modelDetails: { frameSize: 480, sampleRate: 48000, weightsBytes: weightsPayload.length },
+    })
+    await expect(first.ready).resolves.toEqual({
+      type: 'ready',
+      modelDetails: { frameSize: 480, sampleRate: 48000, weightsBytes: weightsPayload.length },
+    })
+
+    const second = await createTrillWorklet(context, {
+      moduleUrl: '/static/trill/trill-worklet-processor.js',
+    })
+    expect(addModule).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const node2 = FakeAudioWorkletNode.instances[1]
+    expect(node2.options.processorOptions.wasmBytes).not.toBe(
+      node1.options.processorOptions.wasmBytes,
+    )
+    expect(node2.options.processorOptions.weightsBytes).not.toBe(
+      node1.options.processorOptions.weightsBytes,
+    )
+    expect(node2.options.processorOptions.bypassUntilReady).toBe(true)
+
+    first.reset()
+    first.dispose()
+    expect(node1.port.posted).toEqual([{ type: 'reset' }, { type: 'dispose' }])
+    expect(node1.disconnected).toBe(true)
+    second.dispose()
+  })
+
+  it('falls back to scalar WASM when SIMD validation fails', async () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(false)
+    const fetchMock = vi.fn(async (url: string) =>
+      url.endsWith('.wasm') ? responseFor(wasmPayload) : responseFor(weightsPayload),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { createTrillWorklet } = await loadSdk()
+    const { context } = makeContext()
+
+    const handle = await createTrillWorklet(context, { baseUrl: '/scalar-test' })
+    expect(fetchMock.mock.calls.map((call) => call[0]).sort()).toEqual([
+      '/scalar-test/trill_scalar.wasm',
+      '/scalar-test/trill_v5.sflt',
+    ])
+    handle.dispose()
+  })
+
+  it('clears cached fetch failure so a retry succeeds', async () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    let wasmAttempts = 0
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('.wasm')) {
+        wasmAttempts += 1
+        if (wasmAttempts === 1) return responseFor(new Uint8Array(), 503)
+        return responseFor(wasmPayload)
+      }
+      return responseFor(weightsPayload)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { createTrillWorklet } = await loadSdk()
+    const { context } = makeContext()
+
+    await expect(createTrillWorklet(context, { baseUrl: '/retry-test' })).rejects.toThrow('503')
+
+    const handle = await createTrillWorklet(context, { baseUrl: '/retry-test' })
+    expect(wasmAttempts).toBe(2)
+    handle.dispose()
+  })
+
+  it('rejects ready on worklet error message, processorerror, and timeout', async () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('.wasm') ? responseFor(wasmPayload) : responseFor(weightsPayload),
+      ),
+    )
+
+    const { createTrillWorklet } = await loadSdk()
+    const { context } = makeContext()
+
+    const first = await createTrillWorklet(context, { baseUrl: '/err-test' })
+    FakeAudioWorkletNode.instances[0].port.emitMessage({
+      type: 'error',
+      message: 'Sample rate mismatch',
+    })
+    await expect(first.ready).rejects.toThrow('Sample rate mismatch')
+
+    const second = await createTrillWorklet(context, { baseUrl: '/err-test' })
+    FakeAudioWorkletNode.instances[1].emitError()
+    await expect(second.ready).rejects.toThrow('AudioWorklet processor failed')
+
+    const third = await createTrillWorklet(context, {
+      baseUrl: '/err-test',
+      readyTimeoutMs: 15,
+    })
+    await expect(third.ready).rejects.toThrow('Timed out')
+  })
+})
+
+describe('trill', () => {
+  it('wires MediaStream through worklet and closes owned AudioContext on dispose', async () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('.wasm') ? responseFor(wasmPayload) : responseFor(weightsPayload),
+      ),
+    )
+
+    const owned = makeStreamContext()
+    const AudioContextSpy = vi.fn(() => owned.context)
+    vi.stubGlobal('AudioContext', AudioContextSpy)
+
+    const { trill } = await loadSdk()
+    const inputStream = { id: 'mic-stream' } as unknown as MediaStream
+
+    const promise = trill(inputStream, { baseUrl: '/stream-test' })
+    await vi.waitFor(() => {
+      expect(FakeAudioWorkletNode.instances.length).toBe(1)
+    })
+    FakeAudioWorkletNode.instances[0].port.emitMessage({ type: 'ready' })
+    const handle = await promise
+
+    expect(AudioContextSpy).toHaveBeenCalledWith({ sampleRate: 48000 })
+    expect(owned.sourceConnect).toHaveBeenCalledWith(FakeAudioWorkletNode.instances[0])
+    expect(FakeAudioWorkletNode.instances[0].connectedTo).toHaveLength(1)
+    expect(handle.stream).toBe(owned.destinationStream)
+
+    handle.dispose()
+    expect(owned.sourceDisconnect).toHaveBeenCalledTimes(1)
+    expect(FakeAudioWorkletNode.instances[0].disconnected).toBe(true)
+    expect(owned.destinationDisconnect).toHaveBeenCalledTimes(1)
+    expect(owned.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('reuses caller-provided AudioContext without closing it on dispose', async () => {
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('.wasm') ? responseFor(wasmPayload) : responseFor(weightsPayload),
+      ),
+    )
+
+    const caller = makeStreamContext()
+    const { trill } = await loadSdk()
+    const inputStream = { id: 'mic-stream' } as unknown as MediaStream
+
+    const promise = trill(inputStream, { baseUrl: '/caller-ctx', context: caller.context })
+    await vi.waitFor(() => {
+      expect(FakeAudioWorkletNode.instances.length).toBe(1)
+    })
+    FakeAudioWorkletNode.instances[0].port.emitMessage({ type: 'ready' })
+    const handle = await promise
+
+    expect(handle.context).toBe(caller.context)
+    handle.dispose()
+    expect(caller.close).not.toHaveBeenCalled()
+  })
+})
+
+describe('AudioWorkletProcessor E2E', () => {
+  const weightsBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.weights))
+
+  for (const variant of [
+    { label: 'SIMD', file: TRILL_ASSET_FILES.simdWasm },
+    { label: 'Scalar', file: TRILL_ASSET_FILES.scalarWasm },
+  ]) {
+    it(`processes 128-sample blocks deterministically with ${variant.label} WASM`, async () => {
+      const wasmBytes = readFileSync(join(ASSETS_DIR, variant.file))
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      const processor = new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: weightsBytes.slice().buffer,
+          bypassUntilReady: false,
+        },
+      })
+
+      const readyMsg = await waitForProcessorEvent(messages)
+      expect(readyMsg.type).toBe('ready')
+      expect(readyMsg.modelDetails).toEqual({
+        frameSize: 480,
+        sampleRate: 48000,
+        weightsBytes: weightsBytes.length,
+      })
+
+      const frameSize = 480
+      const hasGolden = existsSync(GOLDEN_PATH)
+      const golden = hasGolden ? readGolden(GOLDEN_PATH) : null
+      const inputPcm = golden
+        ? golden.inputPcm
+        : Float32Array.from({ length: frameSize * 12 }, (_, i) => Math.sin(i * 0.05) * 0.25)
+
+      const firstRun = runThroughBlocks(processor, inputPcm)
+      const delayed = firstRun.subarray(frameSize)
+      expect(delayed.length).toBe(inputPcm.length - frameSize)
+
+      let energy = 0
+      for (let i = 0; i < delayed.length; i += 1) {
+        expect(Number.isFinite(delayed[i])).toBe(true)
+        energy += delayed[i] * delayed[i]
+      }
+      expect(energy).toBeGreaterThan(0)
+
+      if (golden) {
+        const expected = golden.outPcm.subarray(0, delayed.length)
+        expect(maxAbsErr(delayed, expected)).toBeLessThan(1e-4)
+      }
+
+      processor.port.onmessage?.({ data: { type: 'reset' } })
+      const secondRun = runThroughBlocks(processor, inputPcm)
+      expect(maxAbsErr(firstRun, secondRun)).toBe(0)
+
+      processor.port.onmessage?.({ data: { type: 'dispose' } })
+      expect(processor.process([[new Float32Array(128)]], [[new Float32Array(128)]])).toBe(false)
+    })
+  }
+
+  it('reports sample-rate mismatch error when AudioContext is 44100 Hz', async () => {
+    const wasmBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm))
+    const { ProcessorCtor, messages } = loadProcessorInVm(44100)
+    new ProcessorCtor({
+      processorOptions: {
+        wasmBytes: wasmBytes.slice().buffer,
+        weightsBytes: weightsBytes.slice().buffer,
+      },
+    })
+
+    const errMsg = await waitForProcessorEvent(messages)
+    expect(errMsg.type).toBe('error')
+    expect(String(errMsg.message)).toContain('44100Hz')
+    expect(String(errMsg.message)).toContain('48000Hz')
+  })
+})

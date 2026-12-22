@@ -1,0 +1,9 @@
+node_modules/
+dist/
+rust/target/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.cache/
+*.tgz
+.DS_Store

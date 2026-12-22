@@ -1,0 +1,450 @@
+import math
+from typing import Dict, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from .df3_dsp import (
+    CONV_LOOKAHEAD,
+    DF_LOOKAHEAD,
+    DF_ORDER,
+    FFT_SIZE,
+    FREQ_BINS,
+    HOP_SIZE,
+    MEAN_NORM_INIT,
+    MIN_NB_ERB_FREQS,
+    NB_DF,
+    NB_ERB,
+    NORM_TAU,
+    SAMPLE_RATE,
+    UNIT_NORM_INIT,
+    WNORM,
+    build_erb_fb,
+    calc_norm_alpha,
+    erb_widths,
+    vorbis_window,
+)
+from .model import SuiteFilterV5
+
+
+def _conv_bn_fold(conv: torch.nn.Conv2d, bn: torch.nn.BatchNorm2d) -> Tuple[Tensor, Tensor]:
+    eps = float(bn.eps)
+    gamma = bn.weight.detach().float()
+    beta = bn.bias.detach().float()
+    mean = bn.running_mean.detach().float()
+    var = bn.running_var.detach().float()
+    scale = gamma / torch.sqrt(var + eps)
+    w = conv.weight.detach().float() * scale.view(-1, 1, 1, 1)
+    if conv.bias is not None:
+        b = (conv.bias.detach().float() - mean) * scale + beta
+    else:
+        b = beta - mean * scale
+    return w.contiguous(), b.contiguous()
+
+
+def _grouped_linear_weight_to_row_major(w_gih: Tensor) -> Tensor:
+    return w_gih.detach().float().permute(0, 2, 1).contiguous()
+
+
+def extract_fused_params(model: SuiteFilterV5) -> Dict[str, Tensor]:
+    enc = model.df3.enc
+    erb_dec = model.df3.erb_dec
+    df_dec = model.df3.df_dec
+    corr = model.correction
+
+    p: Dict[str, Tensor] = {}
+
+    w, b = _conv_bn_fold(enc.erb_conv0[1], enc.erb_conv0[2])
+    p["enc.erb_conv0.w"] = w
+    p["enc.erb_conv0.b"] = b
+
+    for name in ("erb_conv1", "erb_conv2", "erb_conv3"):
+        block = getattr(enc, name)
+        p[f"enc.{name}.dw"] = block[0].weight.detach().float().contiguous()
+        pw, pb = _conv_bn_fold(block[1], block[2])
+        p[f"enc.{name}.pw"] = pw
+        p[f"enc.{name}.b"] = pb
+
+    p["enc.df_conv0.dw"] = enc.df_conv0[1].weight.detach().float().contiguous()
+    pw, pb = _conv_bn_fold(enc.df_conv0[2], enc.df_conv0[3])
+    p["enc.df_conv0.pw"] = pw
+    p["enc.df_conv0.b"] = pb
+
+    p["enc.df_conv1.dw"] = enc.df_conv1[0].weight.detach().float().contiguous()
+    pw, pb = _conv_bn_fold(enc.df_conv1[1], enc.df_conv1[2])
+    p["enc.df_conv1.pw"] = pw
+    p["enc.df_conv1.b"] = pb
+
+    p["enc.df_fc_emb.w"] = _grouped_linear_weight_to_row_major(enc.df_fc_emb[0].weight)
+    p["enc.emb_gru.linear_in.w"] = _grouped_linear_weight_to_row_major(enc.emb_gru.linear_in[0].weight)
+    p["enc.emb_gru.gru.w_ih_l0"] = enc.emb_gru.gru.weight_ih_l0.detach().float().contiguous()
+    p["enc.emb_gru.gru.w_hh_l0"] = enc.emb_gru.gru.weight_hh_l0.detach().float().contiguous()
+    p["enc.emb_gru.gru.b_ih_l0"] = enc.emb_gru.gru.bias_ih_l0.detach().float().contiguous()
+    p["enc.emb_gru.gru.b_hh_l0"] = enc.emb_gru.gru.bias_hh_l0.detach().float().contiguous()
+    p["enc.emb_gru.linear_out.w"] = _grouped_linear_weight_to_row_major(enc.emb_gru.linear_out[0].weight)
+
+    p["erb_dec.emb_gru.linear_in.w"] = _grouped_linear_weight_to_row_major(erb_dec.emb_gru.linear_in[0].weight)
+    for lyr in (0, 1):
+        p[f"erb_dec.emb_gru.gru.w_ih_l{lyr}"] = getattr(erb_dec.emb_gru.gru, f"weight_ih_l{lyr}").detach().float().contiguous()
+        p[f"erb_dec.emb_gru.gru.w_hh_l{lyr}"] = getattr(erb_dec.emb_gru.gru, f"weight_hh_l{lyr}").detach().float().contiguous()
+        p[f"erb_dec.emb_gru.gru.b_ih_l{lyr}"] = getattr(erb_dec.emb_gru.gru, f"bias_ih_l{lyr}").detach().float().contiguous()
+        p[f"erb_dec.emb_gru.gru.b_hh_l{lyr}"] = getattr(erb_dec.emb_gru.gru, f"bias_hh_l{lyr}").detach().float().contiguous()
+    p["erb_dec.emb_gru.linear_out.w"] = _grouped_linear_weight_to_row_major(erb_dec.emb_gru.linear_out[0].weight)
+
+    for name in ("conv3p", "conv2p", "conv1p", "conv0p"):
+        block = getattr(erb_dec, name)
+        w, b = _conv_bn_fold(block[0], block[1])
+        p[f"erb_dec.{name}.w"] = w
+        p[f"erb_dec.{name}.b"] = b
+
+    for name in ("convt3", "convt2", "convt1"):
+        block = getattr(erb_dec, name)
+        p[f"erb_dec.{name}.dw"] = block[0].weight.detach().float().contiguous()
+        pw, pb = _conv_bn_fold(block[1], block[2])
+        p[f"erb_dec.{name}.pw"] = pw
+        p[f"erb_dec.{name}.b"] = pb
+
+    w, b = _conv_bn_fold(erb_dec.conv0_out[0], erb_dec.conv0_out[1])
+    p["erb_dec.conv0_out.w"] = w
+    p["erb_dec.conv0_out.b"] = b
+
+    p["df_dec.df_convp.dw"] = df_dec.df_convp[1].weight.detach().float().contiguous()
+    pw, pb = _conv_bn_fold(df_dec.df_convp[2], df_dec.df_convp[3])
+    p["df_dec.df_convp.pw"] = pw
+    p["df_dec.df_convp.b"] = pb
+
+    p["df_dec.df_gru.linear_in.w"] = _grouped_linear_weight_to_row_major(df_dec.df_gru.linear_in[0].weight)
+    for lyr in (0, 1):
+        p[f"df_dec.df_gru.gru.w_ih_l{lyr}"] = getattr(df_dec.df_gru.gru, f"weight_ih_l{lyr}").detach().float().contiguous()
+        p[f"df_dec.df_gru.gru.w_hh_l{lyr}"] = getattr(df_dec.df_gru.gru, f"weight_hh_l{lyr}").detach().float().contiguous()
+        p[f"df_dec.df_gru.gru.b_ih_l{lyr}"] = getattr(df_dec.df_gru.gru, f"bias_ih_l{lyr}").detach().float().contiguous()
+        p[f"df_dec.df_gru.gru.b_hh_l{lyr}"] = getattr(df_dec.df_gru.gru, f"bias_hh_l{lyr}").detach().float().contiguous()
+    p["df_dec.df_skip.w"] = _grouped_linear_weight_to_row_major(df_dec.df_skip.weight)
+    p["df_dec.df_out.w"] = _grouped_linear_weight_to_row_major(df_dec.df_out[0].weight)
+
+    p["corr.in.w"] = corr.corr_in.weight.detach().float().contiguous()
+    p["corr.in.b"] = corr.corr_in.bias.detach().float().contiguous()
+    p["corr.gru.w_ih_l0"] = corr.corr_gru.weight_ih_l0.detach().float().contiguous()
+    p["corr.gru.w_hh_l0"] = corr.corr_gru.weight_hh_l0.detach().float().contiguous()
+    p["corr.gru.b_ih_l0"] = corr.corr_gru.bias_ih_l0.detach().float().contiguous()
+    p["corr.gru.b_hh_l0"] = corr.corr_gru.bias_hh_l0.detach().float().contiguous()
+    p["corr.out.w"] = corr.corr_out.weight.detach().float().contiguous()
+    p["corr.out.b"] = corr.corr_out.bias.detach().float().contiguous()
+    return p
+
+
+def _grouped_linear_row_major(x: Tensor, w_ghi: Tensor) -> Tensor:
+    groups, h_g, i_g = w_ghi.shape
+    xg = x.view(groups, i_g)
+    out = torch.einsum("gi,ghi->gh", xg, w_ghi)
+    return out.reshape(groups * h_g)
+
+
+def _gru_step(x: Tensor, h: Tensor, w_ih: Tensor, w_hh: Tensor, b_ih: Tensor, b_hh: Tensor) -> Tensor:
+    gi = F.linear(x, w_ih, b_ih)
+    gh = F.linear(h, w_hh, b_hh)
+    hid = h.shape[0]
+    r = torch.sigmoid(gi[:hid] + gh[:hid])
+    z = torch.sigmoid(gi[hid : 2 * hid] + gh[hid : 2 * hid])
+    n = torch.tanh(gi[2 * hid :] + r * gh[2 * hid :])
+    return (1.0 - z) * n + z * h
+
+
+def _conv2d_t_frame(buf_c_t_f: Tensor, w: Tensor, b: Tensor | None, fstride: int, fpad: int, groups: int) -> Tensor:
+    out = F.conv2d(buf_c_t_f.unsqueeze(0), w, b, stride=(1, fstride), padding=(0, fpad), groups=groups)
+    return out.squeeze(0).squeeze(1)
+
+
+def _pw_bn_relu(x_cf: Tensor, pw: Tensor, b: Tensor) -> Tensor:
+    out = F.conv2d(x_cf.unsqueeze(0).unsqueeze(2), pw, b)
+    return F.relu(out.squeeze(0).squeeze(1))
+
+
+class StreamingSuiteFilterV5:
+    def __init__(self, params: Dict[str, Tensor], widths: np.ndarray | None = None):
+        self.params = {k: v.detach().float().cpu().contiguous() for k, v in params.items()}
+        self.widths = (
+            erb_widths(SAMPLE_RATE, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS).astype(np.int64)
+            if widths is None
+            else np.asarray(widths, dtype=np.int64)
+        )
+        self.erb_fb = build_erb_fb(self.widths, normalized=True, inverse=False)
+        self.erb_inv_fb = build_erb_fb(self.widths, normalized=True, inverse=True)
+        self.window = vorbis_window(FFT_SIZE)
+        self.norm_alpha = calc_norm_alpha(SAMPLE_RATE, HOP_SIZE, NORM_TAU)
+        self.erb_init = torch.linspace(MEAN_NORM_INIT[0], MEAN_NORM_INIT[1], NB_ERB, dtype=torch.float32)
+        self.unit_init = torch.linspace(UNIT_NORM_INIT[0], UNIT_NORM_INIT[1], NB_DF, dtype=torch.float32)
+        taper = torch.ones(NB_DF, dtype=torch.float32)
+        fade_len = NB_DF - 1 - 80
+        if fade_len > 0:
+            idx = torch.arange(fade_len + 1, dtype=torch.float32)
+            taper[80:] = 0.5 * (1.0 + torch.cos(math.pi * idx / float(fade_len)))
+        self.w_taper = taper
+        self.max_atten = 0.75
+        self.max_recover = 0.20
+        self.max_cplx_scale = 0.15
+        self.lookahead = CONV_LOOKAHEAD
+        self.reset()
+
+    @classmethod
+    def from_model(cls, model: SuiteFilterV5) -> "StreamingSuiteFilterV5":
+        model.eval()
+        return cls(extract_fused_params(model))
+
+    def reset(self) -> None:
+        self.prev_pcm = torch.zeros(HOP_SIZE, dtype=torch.float32)
+        self.ola_buf = torch.zeros(HOP_SIZE, dtype=torch.float32)
+        self.erb_state = self.erb_init.clone()
+        self.unit_state = self.unit_init.clone()
+        self.erb_conv0_buf = torch.zeros(1, 3, NB_ERB, dtype=torch.float32)
+        self.df_conv0_buf = torch.zeros(2, 3, NB_DF, dtype=torch.float32)
+        self.df_convp_buf = torch.zeros(64, DF_ORDER, NB_DF, dtype=torch.float32)
+        self.enc_gru_h = torch.zeros(256, dtype=torch.float32)
+        self.erb_gru_h0 = torch.zeros(256, dtype=torch.float32)
+        self.erb_gru_h1 = torch.zeros(256, dtype=torch.float32)
+        self.df_gru_h0 = torch.zeros(256, dtype=torch.float32)
+        self.df_gru_h1 = torch.zeros(256, dtype=torch.float32)
+        self.corr_gru_h = torch.zeros(64, dtype=torch.float32)
+        self.spec_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.spec_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.frame_idx = 0
+
+    def process_frame(self, frame_480: np.ndarray | Tensor) -> np.ndarray:
+        if isinstance(frame_480, np.ndarray):
+            x_in = torch.from_numpy(frame_480.astype(np.float32, copy=False))
+        else:
+            x_in = frame_480.detach().float().cpu()
+        if x_in.shape != (HOP_SIZE,):
+            raise ValueError(f"Expected frame shape ({HOP_SIZE},), got {tuple(x_in.shape)}")
+
+        buf = torch.cat([self.prev_pcm, x_in], dim=0)
+        self.prev_pcm.copy_(x_in)
+        spec_c = torch.fft.rfft(buf * self.window, n=FFT_SIZE) * float(WNORM)
+        spec_re = spec_c.real.float()
+        spec_im = spec_c.imag.float()
+
+        self.spec_hist_re[:-1].copy_(self.spec_hist_re[1:].clone())
+        self.spec_hist_im[:-1].copy_(self.spec_hist_im[1:].clone())
+        self.spec_hist_re[-1].copy_(spec_re)
+        self.spec_hist_im[-1].copy_(spec_im)
+
+        power = spec_re * spec_re + spec_im * spec_im
+        erb_e = torch.matmul(power, self.erb_fb)
+        erb_db = torch.log10(erb_e + 1e-10) * 10.0
+        a = self.norm_alpha
+        self.erb_state = erb_db * (1.0 - a) + self.erb_state * a
+        feat_erb = (erb_db - self.erb_state) * (1.0 / 40.0)
+
+        df_re = spec_re[:NB_DF]
+        df_im = spec_im[:NB_DF]
+        mag = torch.sqrt(df_re * df_re + df_im * df_im)
+        self.unit_state = mag * (1.0 - a) + self.unit_state * a
+        denom = torch.sqrt(self.unit_state).clamp_min(1e-12)
+        feat_spec = torch.stack([df_re / denom, df_im / denom], dim=0)
+
+        p = self.params
+
+        self.erb_conv0_buf[:, :-1, :].copy_(self.erb_conv0_buf[:, 1:, :].clone())
+        self.erb_conv0_buf[:, -1, :].copy_(feat_erb.unsqueeze(0))
+        e0 = F.relu(_conv2d_t_frame(self.erb_conv0_buf, p["enc.erb_conv0.w"], p["enc.erb_conv0.b"], 1, 1, 1))
+
+        e1_dw = _conv2d_t_frame(e0.unsqueeze(1), p["enc.erb_conv1.dw"], None, 2, 1, 64)
+        e1 = _pw_bn_relu(e1_dw, p["enc.erb_conv1.pw"], p["enc.erb_conv1.b"])
+
+        e2_dw = _conv2d_t_frame(e1.unsqueeze(1), p["enc.erb_conv2.dw"], None, 2, 1, 64)
+        e2 = _pw_bn_relu(e2_dw, p["enc.erb_conv2.pw"], p["enc.erb_conv2.b"])
+
+        e3_dw = _conv2d_t_frame(e2.unsqueeze(1), p["enc.erb_conv3.dw"], None, 1, 1, 64)
+        e3 = _pw_bn_relu(e3_dw, p["enc.erb_conv3.pw"], p["enc.erb_conv3.b"])
+
+        self.df_conv0_buf[:, :-1, :].copy_(self.df_conv0_buf[:, 1:, :].clone())
+        self.df_conv0_buf[:, -1, :].copy_(feat_spec)
+        c0_dw = _conv2d_t_frame(self.df_conv0_buf, p["enc.df_conv0.dw"], None, 1, 1, 2)
+        c0 = _pw_bn_relu(c0_dw, p["enc.df_conv0.pw"], p["enc.df_conv0.b"])
+
+        c1_dw = _conv2d_t_frame(c0.unsqueeze(1), p["enc.df_conv1.dw"], None, 2, 1, 64)
+        c1 = _pw_bn_relu(c1_dw, p["enc.df_conv1.pw"], p["enc.df_conv1.b"])
+
+        cemb = F.relu(_grouped_linear_row_major(c1.permute(1, 0).reshape(-1), p["enc.df_fc_emb.w"]))
+        emb_in = e3.permute(1, 0).reshape(-1) + cemb
+        eh = F.relu(_grouped_linear_row_major(emb_in, p["enc.emb_gru.linear_in.w"]))
+        self.enc_gru_h = _gru_step(
+            eh,
+            self.enc_gru_h,
+            p["enc.emb_gru.gru.w_ih_l0"],
+            p["enc.emb_gru.gru.w_hh_l0"],
+            p["enc.emb_gru.gru.b_ih_l0"],
+            p["enc.emb_gru.gru.b_hh_l0"],
+        )
+        emb = F.relu(_grouped_linear_row_major(self.enc_gru_h, p["enc.emb_gru.linear_out.w"]))
+
+        dh = F.relu(_grouped_linear_row_major(emb, p["erb_dec.emb_gru.linear_in.w"]))
+        self.erb_gru_h0 = _gru_step(
+            dh,
+            self.erb_gru_h0,
+            p["erb_dec.emb_gru.gru.w_ih_l0"],
+            p["erb_dec.emb_gru.gru.w_hh_l0"],
+            p["erb_dec.emb_gru.gru.b_ih_l0"],
+            p["erb_dec.emb_gru.gru.b_hh_l0"],
+        )
+        self.erb_gru_h1 = _gru_step(
+            self.erb_gru_h0,
+            self.erb_gru_h1,
+            p["erb_dec.emb_gru.gru.w_ih_l1"],
+            p["erb_dec.emb_gru.gru.w_hh_l1"],
+            p["erb_dec.emb_gru.gru.b_ih_l1"],
+            p["erb_dec.emb_gru.gru.b_hh_l1"],
+        )
+        d_emb = F.relu(_grouped_linear_row_major(self.erb_gru_h1, p["erb_dec.emb_gru.linear_out.w"]))
+        d_emb_cf = d_emb.view(8, 64).permute(1, 0)
+
+        p3 = F.relu(e3 * p["erb_dec.conv3p.w"].view(64, 1) + p["erb_dec.conv3p.b"].view(64, 1))
+        t3_dw = _conv2d_t_frame((p3 + d_emb_cf).unsqueeze(1), p["erb_dec.convt3.dw"], None, 1, 1, 64)
+        t3 = _pw_bn_relu(t3_dw, p["erb_dec.convt3.pw"], p["erb_dec.convt3.b"])
+
+        p2 = F.relu(e2 * p["erb_dec.conv2p.w"].view(64, 1) + p["erb_dec.conv2p.b"].view(64, 1))
+        t2_in = (p2 + t3).unsqueeze(0).unsqueeze(2)
+        t2_dw = F.conv_transpose2d(
+            t2_in,
+            p["erb_dec.convt2.dw"],
+            None,
+            stride=(1, 2),
+            padding=(0, 1),
+            output_padding=(0, 1),
+            groups=64,
+        ).squeeze(0).squeeze(1)
+        t2 = _pw_bn_relu(t2_dw, p["erb_dec.convt2.pw"], p["erb_dec.convt2.b"])
+
+        p1 = F.relu(e1 * p["erb_dec.conv1p.w"].view(64, 1) + p["erb_dec.conv1p.b"].view(64, 1))
+        t1_in = (p1 + t2).unsqueeze(0).unsqueeze(2)
+        t1_dw = F.conv_transpose2d(
+            t1_in,
+            p["erb_dec.convt1.dw"],
+            None,
+            stride=(1, 2),
+            padding=(0, 1),
+            output_padding=(0, 1),
+            groups=64,
+        ).squeeze(0).squeeze(1)
+        t1 = _pw_bn_relu(t1_dw, p["erb_dec.convt1.pw"], p["erb_dec.convt1.b"])
+
+        p0 = F.relu(e0 * p["erb_dec.conv0p.w"].view(64, 1) + p["erb_dec.conv0p.b"].view(64, 1))
+        mask_erb = torch.sigmoid(
+            _conv2d_t_frame((p0 + t1).unsqueeze(1), p["erb_dec.conv0_out.w"], p["erb_dec.conv0_out.b"], 1, 1, 1)
+        ).squeeze(0)
+
+        self.df_convp_buf[:, :-1, :].copy_(self.df_convp_buf[:, 1:, :].clone())
+        self.df_convp_buf[:, -1, :].copy_(c0)
+        c0p_dw = _conv2d_t_frame(self.df_convp_buf, p["df_dec.df_convp.dw"], None, 1, 0, 2)
+        c0p = _pw_bn_relu(c0p_dw, p["df_dec.df_convp.pw"], p["df_dec.df_convp.b"])
+
+        fh = F.relu(_grouped_linear_row_major(emb, p["df_dec.df_gru.linear_in.w"]))
+        self.df_gru_h0 = _gru_step(
+            fh,
+            self.df_gru_h0,
+            p["df_dec.df_gru.gru.w_ih_l0"],
+            p["df_dec.df_gru.gru.w_hh_l0"],
+            p["df_dec.df_gru.gru.b_ih_l0"],
+            p["df_dec.df_gru.gru.b_hh_l0"],
+        )
+        self.df_gru_h1 = _gru_step(
+            self.df_gru_h0,
+            self.df_gru_h1,
+            p["df_dec.df_gru.gru.w_ih_l1"],
+            p["df_dec.df_gru.gru.w_hh_l1"],
+            p["df_dec.df_gru.gru.b_ih_l1"],
+            p["df_dec.df_gru.gru.b_hh_l1"],
+        )
+        fskip = _grouped_linear_row_major(emb, p["df_dec.df_skip.w"])
+        fout = torch.tanh(_grouped_linear_row_major(self.df_gru_h1 + fskip, p["df_dec.df_out.w"]))
+        df_coefs = fout.view(NB_DF, DF_ORDER * 2) + c0p.permute(1, 0)
+
+        t = self.frame_idx
+        self.frame_idx += 1
+        if t < self.lookahead:
+            return np.zeros(HOP_SIZE, dtype=np.float32)
+
+        full_mask = torch.matmul(mask_erb, self.erb_inv_fb)
+        sx_re = self.spec_hist_re[DF_ORDER - 1 - DF_LOOKAHEAD]
+        sx_im = self.spec_hist_im[DF_ORDER - 1 - DF_LOOKAHEAD]
+
+        sy_re = sx_re * full_mask
+        sy_im = sx_im * full_mask
+
+        df_re_acc = torch.zeros(NB_DF, dtype=torch.float32)
+        df_im_acc = torch.zeros(NB_DF, dtype=torch.float32)
+        for n in range(DF_ORDER):
+            sr_n = self.spec_hist_re[n, :NB_DF]
+            si_n = self.spec_hist_im[n, :NB_DF]
+            cr_n = df_coefs[:, 2 * n]
+            ci_n = df_coefs[:, 2 * n + 1]
+            df_re_acc = df_re_acc + (sr_n * cr_n - si_n * ci_n)
+            df_im_acc = df_im_acc + (sr_n * ci_n + si_n * cr_n)
+        sy_re[:NB_DF] = df_re_acc
+        sy_im[:NB_DF] = df_im_acc
+
+        sr_re = sx_re - sy_re
+        sr_im = sx_im - sy_im
+        px = sx_re * sx_re + sx_im * sx_im
+        py = sy_re * sy_re + sy_im * sy_im
+        pr = sr_re * sr_re + sr_im * sr_im
+        ex = torch.matmul(px, self.erb_fb)
+        ey = torch.matmul(py, self.erb_fb)
+        er = torch.matmul(pr, self.erb_fb)
+        eps_t = max(float(ex.mean().item()) * 1e-8, 1e-20)
+        f_y = torch.log((ey + eps_t) / (ex + eps_t)).clamp(-6.0, 2.0)
+        f_r = torch.log((er + eps_t) / (ex + eps_t)).clamp(-6.0, 2.0)
+        log_ex = torch.log(ex + eps_t)
+        f_tilt = (log_ex - log_ex.mean()).clamp(-6.0, 6.0)
+
+        corr_in = torch.cat([emb, f_y, f_r, f_tilt], dim=0)
+        ch = F.silu(F.linear(corr_in, p["corr.in.w"], p["corr.in.b"]))
+        self.corr_gru_h = _gru_step(
+            ch,
+            self.corr_gru_h,
+            p["corr.gru.w_ih_l0"],
+            p["corr.gru.w_hh_l0"],
+            p["corr.gru.b_ih_l0"],
+            p["corr.gru.b_hh_l0"],
+        )
+        raw = F.linear(self.corr_gru_h, p["corr.out.w"], p["corr.out.b"])
+        a_erb = self.max_atten * torch.sigmoid(raw[:NB_ERB])
+        b_erb = self.max_recover * torch.sigmoid(raw[NB_ERB : 2 * NB_ERB]) * (1.0 - a_erb)
+        a_full = torch.matmul(a_erb, self.erb_inv_fb)
+        b_full = torch.matmul(b_erb, self.erb_inv_fb)
+
+        delta = self.max_cplx_scale * torch.tanh(raw[2 * NB_ERB :].view(NB_DF, 2))
+        sy_lo_re = sy_re[:NB_DF]
+        sy_lo_im = sy_im[:NB_DF]
+        c_re = (delta[:, 0] * sy_lo_re - delta[:, 1] * sy_lo_im) * self.w_taper
+        c_im = (delta[:, 0] * sy_lo_im + delta[:, 1] * sy_lo_re) * self.w_taper
+
+        s_hat_re = (1.0 - a_full) * sy_re + b_full * sr_re
+        s_hat_im = (1.0 - a_full) * sy_im + b_full * sr_im
+        s_hat_re[:NB_DF] = s_hat_re[:NB_DF] + c_re
+        s_hat_im[:NB_DF] = s_hat_im[:NB_DF] + c_im
+
+        s_hat_c = torch.complex(s_hat_re, s_hat_im)
+        time_frame = torch.fft.irfft(s_hat_c, n=FFT_SIZE) * (float(FFT_SIZE) * self.window)
+        out = self.ola_buf + time_frame[:HOP_SIZE]
+        self.ola_buf.copy_(time_frame[HOP_SIZE:])
+        return out.numpy().astype(np.float32, copy=True)
+
+    def process_wav(self, wav: np.ndarray | Tensor) -> np.ndarray:
+        if isinstance(wav, Tensor):
+            x = wav.detach().float().cpu().numpy()
+        else:
+            x = np.asarray(wav, dtype=np.float32)
+        orig_len = len(x)
+        latency = (self.lookahead + 1) * HOP_SIZE
+        n_frames = int(math.ceil(orig_len / float(HOP_SIZE))) + self.lookahead + 1
+        padded = np.zeros(n_frames * HOP_SIZE, dtype=np.float32)
+        padded[:orig_len] = x
+        out_full = np.zeros(n_frames * HOP_SIZE, dtype=np.float32)
+        self.reset()
+        for t in range(n_frames):
+            s = t * HOP_SIZE
+            out_full[s : s + HOP_SIZE] = self.process_frame(padded[s : s + HOP_SIZE])
+        return out_full[latency : latency + orig_len].copy()

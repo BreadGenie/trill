@@ -1,0 +1,908 @@
+{
+  "format": "SFLT",
+  "version": 5,
+  "quant_scheme": "keep_df_mixed_int8_fp16",
+  "sample_rate": 48000,
+  "fft_size": 960,
+  "hop_size": 480,
+  "nb_erb": 32,
+  "nb_df": 96,
+  "df_order": 5,
+  "norm_alpha": 0.99,
+  "raw_bytes": 3240448,
+  "gzip_bytes": 2970835,
+  "counts": {
+    "int8": 7,
+    "fp16": 39,
+    "fp32": 29,
+    "total": 75
+  },
+  "erb_widths": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    5,
+    5,
+    7,
+    7,
+    8,
+    10,
+    12,
+    13,
+    15,
+    18,
+    20,
+    24,
+    28,
+    31,
+    37,
+    42,
+    50,
+    56,
+    67
+  ],
+  "tensors": [
+    {
+      "name": "enc.erb_conv0.w",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "rows": 64,
+      "cols": 9,
+      "dtype": "fp16",
+      "offset": 192
+    },
+    {
+      "name": "enc.erb_conv0.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1360
+    },
+    {
+      "name": "enc.erb_conv1.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 1632
+    },
+    {
+      "name": "enc.erb_conv1.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 2032
+    },
+    {
+      "name": "enc.erb_conv1.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 10240
+    },
+    {
+      "name": "enc.erb_conv2.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 10512
+    },
+    {
+      "name": "enc.erb_conv2.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 10912
+    },
+    {
+      "name": "enc.erb_conv2.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 19120
+    },
+    {
+      "name": "enc.erb_conv3.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 19392
+    },
+    {
+      "name": "enc.erb_conv3.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 19792
+    },
+    {
+      "name": "enc.erb_conv3.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 28000
+    },
+    {
+      "name": "enc.df_conv0.dw",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "rows": 64,
+      "cols": 9,
+      "dtype": "fp16",
+      "offset": 28272
+    },
+    {
+      "name": "enc.df_conv0.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 29440
+    },
+    {
+      "name": "enc.df_conv0.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 37648
+    },
+    {
+      "name": "enc.df_conv1.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 37920
+    },
+    {
+      "name": "enc.df_conv1.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 38320
+    },
+    {
+      "name": "enc.df_conv1.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 46528
+    },
+    {
+      "name": "enc.df_fc_emb.w",
+      "shape": [
+        32,
+        16,
+        96
+      ],
+      "rows": 512,
+      "cols": 96,
+      "dtype": "int8",
+      "offset": 46800
+    },
+    {
+      "name": "enc.emb_gru.linear_in.w",
+      "shape": [
+        16,
+        16,
+        32
+      ],
+      "rows": 256,
+      "cols": 32,
+      "dtype": "fp16",
+      "offset": 98016
+    },
+    {
+      "name": "enc.emb_gru.gru.w_ih_l0",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "int8",
+      "offset": 114416
+    },
+    {
+      "name": "enc.emb_gru.gru.w_hh_l0",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "int8",
+      "offset": 314112
+    },
+    {
+      "name": "enc.emb_gru.gru.b_ih_l0",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 513808
+    },
+    {
+      "name": "enc.emb_gru.gru.b_hh_l0",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 516896
+    },
+    {
+      "name": "enc.emb_gru.linear_out.w",
+      "shape": [
+        16,
+        32,
+        16
+      ],
+      "rows": 512,
+      "cols": 16,
+      "dtype": "fp16",
+      "offset": 519984
+    },
+    {
+      "name": "erb_dec.emb_gru.linear_in.w",
+      "shape": [
+        16,
+        16,
+        32
+      ],
+      "rows": 256,
+      "cols": 32,
+      "dtype": "fp16",
+      "offset": 536384
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.w_ih_l0",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "int8",
+      "offset": 552784
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.w_hh_l0",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "int8",
+      "offset": 752480
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.b_ih_l0",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 952176
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.b_hh_l0",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 955264
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.w_ih_l1",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "int8",
+      "offset": 958352
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.w_hh_l1",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "int8",
+      "offset": 1158048
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.b_ih_l1",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1357744
+    },
+    {
+      "name": "erb_dec.emb_gru.gru.b_hh_l1",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1360832
+    },
+    {
+      "name": "erb_dec.emb_gru.linear_out.w",
+      "shape": [
+        16,
+        32,
+        16
+      ],
+      "rows": 512,
+      "cols": 16,
+      "dtype": "fp16",
+      "offset": 1363920
+    },
+    {
+      "name": "erb_dec.conv3p.w",
+      "shape": [
+        64,
+        1,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp16",
+      "offset": 1380320
+    },
+    {
+      "name": "erb_dec.conv3p.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1380464
+    },
+    {
+      "name": "erb_dec.convt3.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 1380736
+    },
+    {
+      "name": "erb_dec.convt3.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 1381136
+    },
+    {
+      "name": "erb_dec.convt3.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1389344
+    },
+    {
+      "name": "erb_dec.conv2p.w",
+      "shape": [
+        64,
+        1,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp16",
+      "offset": 1389616
+    },
+    {
+      "name": "erb_dec.conv2p.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1389760
+    },
+    {
+      "name": "erb_dec.convt2.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 1390032
+    },
+    {
+      "name": "erb_dec.convt2.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 1390432
+    },
+    {
+      "name": "erb_dec.convt2.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1398640
+    },
+    {
+      "name": "erb_dec.conv1p.w",
+      "shape": [
+        64,
+        1,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp16",
+      "offset": 1398912
+    },
+    {
+      "name": "erb_dec.conv1p.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1399056
+    },
+    {
+      "name": "erb_dec.convt1.dw",
+      "shape": [
+        64,
+        1,
+        1,
+        3
+      ],
+      "rows": 64,
+      "cols": 3,
+      "dtype": "fp16",
+      "offset": 1399328
+    },
+    {
+      "name": "erb_dec.convt1.pw",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 1399728
+    },
+    {
+      "name": "erb_dec.convt1.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1407936
+    },
+    {
+      "name": "erb_dec.conv0p.w",
+      "shape": [
+        64,
+        1,
+        1,
+        1
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp16",
+      "offset": 1408208
+    },
+    {
+      "name": "erb_dec.conv0p.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1408352
+    },
+    {
+      "name": "erb_dec.conv0_out.w",
+      "shape": [
+        1,
+        64,
+        1,
+        3
+      ],
+      "rows": 1,
+      "cols": 192,
+      "dtype": "fp16",
+      "offset": 1408624
+    },
+    {
+      "name": "erb_dec.conv0_out.b",
+      "shape": [
+        1
+      ],
+      "rows": 1,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1409024
+    },
+    {
+      "name": "df_dec.df_convp.dw",
+      "shape": [
+        10,
+        32,
+        5,
+        1
+      ],
+      "rows": 10,
+      "cols": 160,
+      "dtype": "fp16",
+      "offset": 1409056
+    },
+    {
+      "name": "df_dec.df_convp.pw",
+      "shape": [
+        10,
+        10,
+        1,
+        1
+      ],
+      "rows": 10,
+      "cols": 10,
+      "dtype": "fp16",
+      "offset": 1412272
+    },
+    {
+      "name": "df_dec.df_convp.b",
+      "shape": [
+        10
+      ],
+      "rows": 10,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 1412496
+    },
+    {
+      "name": "df_dec.df_gru.linear_in.w",
+      "shape": [
+        8,
+        32,
+        64
+      ],
+      "rows": 256,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 1412560
+    },
+    {
+      "name": "df_dec.df_gru.gru.w_ih_l0",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "fp16",
+      "offset": 1445344
+    },
+    {
+      "name": "df_dec.df_gru.gru.w_hh_l0",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "fp16",
+      "offset": 1838576
+    },
+    {
+      "name": "df_dec.df_gru.gru.b_ih_l0",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 2231808
+    },
+    {
+      "name": "df_dec.df_gru.gru.b_hh_l0",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 2234896
+    },
+    {
+      "name": "df_dec.df_gru.gru.w_ih_l1",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "fp16",
+      "offset": 2237984
+    },
+    {
+      "name": "df_dec.df_gru.gru.w_hh_l1",
+      "shape": [
+        768,
+        256
+      ],
+      "rows": 768,
+      "cols": 256,
+      "dtype": "fp16",
+      "offset": 2631216
+    },
+    {
+      "name": "df_dec.df_gru.gru.b_ih_l1",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 3024448
+    },
+    {
+      "name": "df_dec.df_gru.gru.b_hh_l1",
+      "shape": [
+        768
+      ],
+      "rows": 768,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 3027536
+    },
+    {
+      "name": "df_dec.df_skip.w",
+      "shape": [
+        16,
+        16,
+        32
+      ],
+      "rows": 256,
+      "cols": 32,
+      "dtype": "fp16",
+      "offset": 3030624
+    },
+    {
+      "name": "df_dec.df_out.w",
+      "shape": [
+        16,
+        60,
+        16
+      ],
+      "rows": 960,
+      "cols": 16,
+      "dtype": "fp16",
+      "offset": 3047024
+    },
+    {
+      "name": "corr.in.w",
+      "shape": [
+        64,
+        608
+      ],
+      "rows": 64,
+      "cols": 608,
+      "dtype": "fp16",
+      "offset": 3077760
+    },
+    {
+      "name": "corr.in.b",
+      "shape": [
+        64
+      ],
+      "rows": 64,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 3155600
+    },
+    {
+      "name": "corr.gru.w_ih_l0",
+      "shape": [
+        192,
+        64
+      ],
+      "rows": 192,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 3155872
+    },
+    {
+      "name": "corr.gru.w_hh_l0",
+      "shape": [
+        192,
+        64
+      ],
+      "rows": 192,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 3180464
+    },
+    {
+      "name": "corr.gru.b_ih_l0",
+      "shape": [
+        192
+      ],
+      "rows": 192,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 3205056
+    },
+    {
+      "name": "corr.gru.b_hh_l0",
+      "shape": [
+        192
+      ],
+      "rows": 192,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 3205840
+    },
+    {
+      "name": "corr.out.w",
+      "shape": [
+        256,
+        64
+      ],
+      "rows": 256,
+      "cols": 64,
+      "dtype": "fp16",
+      "offset": 3206624
+    },
+    {
+      "name": "corr.out.b",
+      "shape": [
+        256
+      ],
+      "rows": 256,
+      "cols": 1,
+      "dtype": "fp32",
+      "offset": 3239408
+    }
+  ]
+}
