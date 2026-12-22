@@ -189,8 +189,7 @@ input {
 }
 
 .btn.subtle:active,
-.btn.ghost:active,
-.btn[aria-pressed='true'] {
+.btn.ghost:active {
   background: var(--surface-gray-4);
 }
 

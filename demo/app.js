@@ -26,7 +26,6 @@ const dom = {
   recordLabel: byId('recordLabel'),
   recordTimer: byId('recordTimer'),
   recordAgainBtn: byId('recordAgainBtn'),
-  monitorBtn: byId('monitorBtn'),
   noiseTabs: byId('noiseTabs'),
   drop: byId('drop'),
   dropText: byId('dropText'),
@@ -697,7 +696,6 @@ const canvas = dom.card.querySelector('canvas')
 const readout = dom.card.querySelector('[data-role="readout"]')
 
 let noiseMode = document.querySelector('#noiseTabs input:checked').value
-let monitoring = false
 let session = null
 let live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
 
@@ -721,16 +719,8 @@ function setView(view) {
   dom.recordBtn.disabled = view === 'busy'
   dom.recordLabel.textContent = recording ? 'Stop' : 'Record'
   dom.recordTimer.hidden = !recording
-  dom.monitorBtn.hidden = !recording
   dom.chooseBtn.disabled = recording || view === 'busy'
   if (recording) dom.recordTimer.textContent = formatTime(0)
-}
-
-function updateMonitor() {
-  dom.monitorBtn.setAttribute('aria-pressed', String(monitoring))
-  if (session) {
-    session.monitorGain.gain.setTargetAtTime(monitoring ? 1 : 0, session.context.currentTime, 0.015)
-  }
 }
 
 function describeMicError(error) {
@@ -829,8 +819,6 @@ async function startRecording() {
     })
     next.injector = createNoiseInjector(context)
     next.injector.setMode(noiseMode)
-    next.monitorGain = context.createGain()
-    next.monitorGain.gain.value = 0
 
     const rawBus = context.createGain()
     rawBus.channelCount = 1
@@ -844,8 +832,6 @@ async function startRecording() {
     rawBus.connect(worklet.node)
     rawBus.connect(next.recorder, 0, 0)
     worklet.node.connect(next.recorder, 0, 1)
-    worklet.node.connect(next.monitorGain)
-    next.monitorGain.connect(context.destination)
     next.recorder.connect(context.destination)
 
     next.recorder.port.onmessage = (event) => {
@@ -862,13 +848,11 @@ async function startRecording() {
 
     const refocus = document.activeElement === document.body || document.activeElement === dom.recordAgainBtn
     session = next
-    monitoring = false
     live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
     player.unload()
     readout.textContent = ''
     setView('recording')
     if (refocus) dom.recordBtn.focus({ preventScroll: true })
-    updateMonitor()
     renderCard()
     next.recorder.port.postMessage({ type: 'start' })
   } catch (error) {
@@ -979,10 +963,6 @@ dom.themeToggle.addEventListener('click', () => {
 
 dom.recordBtn.addEventListener('click', () => void (session ? stopRecording() : startRecording()))
 dom.recordAgainBtn.addEventListener('click', () => void startRecording())
-dom.monitorBtn.addEventListener('click', () => {
-  monitoring = !monitoring
-  updateMonitor()
-})
 
 dom.noiseTabs.addEventListener('change', (event) => {
   noiseMode = event.target.value
