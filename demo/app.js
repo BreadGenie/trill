@@ -5,119 +5,57 @@ const HOP_SIZE = 480
 const MODEL_LATENCY_FRAMES = 3
 const WORKLET_DELAY_SAMPLES = 4 * HOP_SIZE
 const OFFLINE_DELAY_SAMPLES = MODEL_LATENCY_FRAMES * HOP_SIZE
+const CROSSFADE_SECONDS = 0.012
 const RECORDER_PROCESSOR_NAME = 'trill-demo-recorder'
 const ASSETS_BASE_URL = new URL('../assets/', import.meta.url).href.replace(/\/+$/, '')
 const RECORDER_WORKLET_URL = new URL('./recorder-worklet.js', import.meta.url).href
 
-const MIN_SPEC_DB = -96
-const MAX_SPEC_DB = -18
-const MIN_METER_DB = -60
-const AXIS_WIDTH = 44
+const BAR_WIDTH = 2
+const BAR_PITCH = 3
+const LIVE_NOISE_WINDOW = 96
+const POWER_FRAME = 2 * HOP_SIZE
 
 const useSimd = supportsWasmSimd()
 const activeWasmFile = useSimd ? TRILL_ASSET_FILES.simdWasm : TRILL_ASSET_FILES.scalarWasm
+const engineLabel = useSimd ? 'SIMD' : 'Scalar'
 
+const byId = (id) => document.getElementById(id)
 const dom = {
-  engineStatusPill: document.getElementById('engineStatusPill'),
-  engineStatusText: document.getElementById('engineStatusText'),
-  backendPill: document.getElementById('backendPill'),
-  backendText: document.getElementById('backendText'),
-  errorBanner: document.getElementById('errorBanner'),
-  errorText: document.getElementById('errorText'),
-  dismissErrorBtn: document.getElementById('dismissErrorBtn'),
-  micToggleBtn: document.getElementById('micToggleBtn'),
-  micToggleLabel: document.getElementById('micToggleLabel'),
-  recIndicator: document.getElementById('recIndicator'),
-  recTimer: document.getElementById('recTimer'),
-  monitorToggle: document.getElementById('monitorToggle'),
-  liveModeRawBtn: document.getElementById('liveModeRawBtn'),
-  liveModeCleanBtn: document.getElementById('liveModeCleanBtn'),
-  noiseTypeGroup: document.getElementById('noiseTypeGroup'),
-  noiseLevelSlider: document.getElementById('noiseLevelSlider'),
-  noiseLevelReadout: document.getElementById('noiseLevelReadout'),
-  spectrogramCanvas: document.getElementById('spectrogramCanvas'),
-  suppressionValue: document.getElementById('suppressionValue'),
-  suppressionBar: document.getElementById('suppressionBar'),
-  rawMeterFill: document.getElementById('rawMeterFill'),
-  rawMeterPeak: document.getElementById('rawMeterPeak'),
-  rawDbText: document.getElementById('rawDbText'),
-  cleanMeterFill: document.getElementById('cleanMeterFill'),
-  cleanMeterPeak: document.getElementById('cleanMeterPeak'),
-  cleanDbText: document.getElementById('cleanDbText'),
-  micAbCard: document.getElementById('micAbCard'),
-  dropzone: document.getElementById('dropzone'),
-  fileInput: document.getElementById('fileInput'),
-  fileProgress: document.getElementById('fileProgress'),
-  fileProgressLabel: document.getElementById('fileProgressLabel'),
-  fileProgressPct: document.getElementById('fileProgressPct'),
-  fileProgressFill: document.getElementById('fileProgressFill'),
-  fileSpeedBanner: document.getElementById('fileSpeedBanner'),
-  fileSpeedPrimary: document.getElementById('fileSpeedPrimary'),
-  fileSpeedMeta: document.getElementById('fileSpeedMeta'),
-  fileAbCard: document.getElementById('fileAbCard'),
+  status: byId('status'),
+  themeToggle: byId('themeToggle'),
+  micCard: byId('micCard'),
+  micHint: byId('micHint'),
+  micError: byId('micError'),
+  captureControls: byId('captureControls'),
+  reviewControls: byId('reviewControls'),
+  recordBtn: byId('recordBtn'),
+  recordLabel: byId('recordLabel'),
+  recordTimer: byId('recordTimer'),
+  recordAgainBtn: byId('recordAgainBtn'),
+  monitorBtn: byId('monitorBtn'),
+  noiseTabs: byId('noiseTabs'),
+  noiseLevel: byId('noiseLevel'),
+  drop: byId('drop'),
+  dropText: byId('dropText'),
+  chooseBtn: byId('chooseBtn'),
+  fileInput: byId('fileInput'),
+  fileError: byId('fileError'),
+  fileCard: byId('fileCard'),
 }
 
-const COLOR_STOPS = [
-  [0.0, 8, 10, 14],
-  [0.22, 24, 34, 72],
-  [0.44, 13, 128, 120],
-  [0.68, 52, 211, 153],
-  [0.86, 251, 191, 36],
-  [1.0, 255, 247, 237],
-]
-
-const COLOR_LUT = new Uint8ClampedArray(256 * 3)
-for (let i = 0; i < 256; i += 1) {
-  const t = i / 255
-  let s0 = COLOR_STOPS[0]
-  let s1 = COLOR_STOPS[COLOR_STOPS.length - 1]
-  for (let k = 0; k < COLOR_STOPS.length - 1; k += 1) {
-    if (t >= COLOR_STOPS[k][0] && t <= COLOR_STOPS[k + 1][0]) {
-      s0 = COLOR_STOPS[k]
-      s1 = COLOR_STOPS[k + 1]
-      break
-    }
-  }
-  const span = Math.max(1e-6, s1[0] - s0[0])
-  const u = (t - s0[0]) / span
-  COLOR_LUT[i * 3] = Math.round(s0[1] + (s1[1] - s0[1]) * u)
-  COLOR_LUT[i * 3 + 1] = Math.round(s0[2] + (s1[2] - s0[2]) * u)
-  COLOR_LUT[i * 3 + 2] = Math.round(s0[3] + (s1[3] - s0[3]) * u)
+function setStatus(state, text) {
+  dom.status.dataset.state = state
+  dom.status.textContent = text
 }
 
-function showError(message) {
-  dom.errorText.textContent = message
-  dom.errorBanner.hidden = false
+function setError(element, message) {
+  element.textContent = message
+  element.hidden = !message
 }
 
-function clearError() {
-  dom.errorBanner.hidden = true
-  dom.errorText.textContent = ''
-}
-
-function setEngineStatus(state, text) {
-  dom.engineStatusPill.dataset.state = state
-  dom.engineStatusText.textContent = text
-}
-
-function formatTimer(seconds) {
-  const clamped = Math.max(0, seconds)
-  const mins = Math.floor(clamped / 60)
-  const secs = clamped % 60
-  return `${String(mins).padStart(2, '0')}:${secs.toFixed(1).padStart(4, '0')}`
-}
-
-function formatTimeLong(seconds) {
-  const clamped = Math.max(0, seconds)
-  const mins = Math.floor(clamped / 60)
-  const secs = clamped % 60
-  return `${String(mins).padStart(2, '0')}:${secs.toFixed(2).padStart(5, '0')}`
-}
-
-function formatDb(db) {
-  if (!Number.isFinite(db) || db <= MIN_METER_DB + 0.5) return '−∞ dB'
-  if (db >= 0) return `+${db.toFixed(1)} dB`
-  return `−${Math.abs(db).toFixed(1)} dB`
+function formatTime(seconds) {
+  const whole = Math.floor(Math.max(0, seconds))
+  return `${String(Math.floor(whole / 60)).padStart(2, '0')}:${String(whole % 60).padStart(2, '0')}`
 }
 
 function concatChunks(chunks) {
@@ -132,17 +70,6 @@ function concatChunks(chunks) {
     offset += chunks[i].length
   }
   return merged
-}
-
-function computeRmsDb(buf) {
-  let sum = 0
-  for (let i = 0; i < buf.length; i += 1) {
-    const v = buf[i]
-    sum += v * v
-  }
-  const rms = Math.sqrt(sum / Math.max(1, buf.length))
-  if (rms <= 1e-6) return -100
-  return 20 * Math.log10(rms)
 }
 
 function encodeWav(samples, sampleRate) {
@@ -191,6 +118,47 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+function peakOf(samples, start, end) {
+  let peak = 0
+  for (let i = start; i < end; i += 1) {
+    const value = Math.abs(samples[i])
+    if (value > peak) peak = value
+  }
+  return peak
+}
+
+function powerOf(samples, start, end) {
+  let sum = 0
+  for (let i = start; i < end; i += 1) sum += samples[i] * samples[i]
+  return sum / Math.max(1, end - start)
+}
+
+function framePowers(samples) {
+  const powers = []
+  for (let start = 0; start + POWER_FRAME <= samples.length; start += POWER_FRAME) {
+    powers.push(powerOf(samples, start, start + POWER_FRAME))
+  }
+  return powers
+}
+
+function noiseReductionDb(rawPowers, cleanPowers) {
+  const count = Math.min(rawPowers.length, cleanPowers.length)
+  const frames = []
+  for (let i = 0; i < count; i += 1) {
+    if (rawPowers[i] > 1e-8) frames.push([rawPowers[i], cleanPowers[i]])
+  }
+  if (frames.length < 10) return 0
+  frames.sort((a, b) => a[0] - b[0])
+  const quiet = frames.slice(0, Math.ceil(frames.length * 0.2))
+  let raw = 0
+  let clean = 0
+  for (const [rawPower, cleanPower] of quiet) {
+    raw += rawPower
+    clean += cleanPower
+  }
+  return Math.max(0, Math.min(60, 10 * Math.log10(raw / Math.max(clean, 1e-12))))
+}
+
 function createNoiseBuffer(ctx, durationSeconds, shape) {
   const length = Math.floor(ctx.sampleRate * durationSeconds)
   const buffer = ctx.createBuffer(1, length, ctx.sampleRate)
@@ -200,13 +168,6 @@ function createNoiseBuffer(ctx, durationSeconds, shape) {
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0
     return (seed / 0xffffffff) * 2 - 1
-  }
-
-  if (shape === 'white') {
-    for (let i = 0; i < length; i += 1) {
-      data[i] = rand() * 0.5
-    }
-    return buffer
   }
 
   if (shape === 'pink') {
@@ -276,8 +237,6 @@ function createNoiseInjector(ctx) {
   crowdGain.gain.value = 0
   const keyboardGain = ctx.createGain()
   keyboardGain.gain.value = 0
-  const hissGain = ctx.createGain()
-  hissGain.gain.value = 0
 
   const sources = []
   const startLoop = (buffer, target) => {
@@ -361,30 +320,19 @@ function createNoiseInjector(ctx) {
   kbFilter.connect(keyboardGain)
   startLoop(kbBuf, kbFilter)
 
-  const hissBuf = createNoiseBuffer(ctx, 4, 'white')
-  const hissShelf = ctx.createBiquadFilter()
-  hissShelf.type = 'highshelf'
-  hissShelf.frequency.value = 1400
-  hissShelf.gain.value = 6
-  hissShelf.connect(hissGain)
-  startLoop(hissBuf, hissShelf)
-
   acGain.connect(output)
   crowdGain.connect(output)
   keyboardGain.connect(output)
-  hissGain.connect(output)
 
   const modeGains = {
     ac: acGain,
     crowd: crowdGain,
     keyboard: keyboardGain,
-    hiss: hissGain,
   }
   const modeScale = {
     ac: 0.72,
     crowd: 0.88,
     keyboard: 0.65,
-    hiss: 0.42,
   }
 
   let currentMode = 'off'
@@ -545,1024 +493,644 @@ async function decodeTo48kMono(file) {
   }
 }
 
-class SpectrogramView {
-  constructor(canvas) {
-    this.canvas = canvas
-    this.ctx = canvas.getContext('2d')
-    this.bufferCanvas = document.createElement('canvas')
-    this.bufferCtx = this.bufferCanvas.getContext('2d')
-    this.width = 0
-    this.height = 0
-    this.dpr = 1
-    this.plotW = 0
-    this.columnRaw = null
-    this.columnClean = null
-    this.resize()
+function drawTracks(canvas, { raw, clean, count, emphasis, playhead }) {
+  const width = canvas.clientWidth
+  const height = canvas.clientHeight
+  if (width === 0 || height === 0) return
+  const dpr = window.devicePixelRatio || 1
+  const pixelWidth = Math.round(width * dpr)
+  const pixelHeight = Math.round(height * dpr)
+  if (canvas.width !== pixelWidth) canvas.width = pixelWidth
+  if (canvas.height !== pixelHeight) canvas.height = pixelHeight
+
+  const styles = getComputedStyle(canvas)
+  const color = (name) => styles.getPropertyValue(name).trim()
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, width, height)
+
+  let reference = 0.1
+  for (let i = 0; i < raw.length; i += 1) {
+    reference = Math.max(reference, raw[i], clean[i])
   }
-
-  resize() {
-    const rect = this.canvas.getBoundingClientRect()
-    const w = Math.max(320, Math.floor(rect.width))
-    const h = Math.max(220, Math.floor(rect.height))
-    const dpr = Math.min(2, window.devicePixelRatio || 1)
-    if (w === this.width && h === this.height && dpr === this.dpr) return
-
-    this.width = w
-    this.height = h
-    this.dpr = dpr
-    this.canvas.width = Math.floor(w * dpr)
-    this.canvas.height = Math.floor(h * dpr)
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-
-    this.plotW = Math.max(100, w - AXIS_WIDTH)
-    this.bufferCanvas.width = this.plotW
-    this.bufferCanvas.height = h
-    this.bufferCtx.fillStyle = '#080a0d'
-    this.bufferCtx.fillRect(0, 0, this.plotW, h)
-
-    const halfH = Math.floor((h - 2) / 2)
-    this.columnRaw = this.bufferCtx.createImageData(2, halfH)
-    this.columnClean = this.bufferCtx.createImageData(2, halfH)
-    this.renderOverlay()
-  }
-
-  clear() {
-    this.bufferCtx.fillStyle = '#080a0d'
-    this.bufferCtx.fillRect(0, 0, this.plotW, this.height)
-    this.renderOverlay()
-  }
-
-  pushFrame(rawBins, cleanBins) {
-    const h = this.height
-    const halfH = Math.floor((h - 2) / 2)
-    const step = 2
-    const bctx = this.bufferCtx
-    bctx.drawImage(this.bufferCanvas, step, 0, this.plotW - step, h, 0, 0, this.plotW - step, h)
-
-    const paintColumn = (imgData, bins) => {
-      const data = imgData.data
-      const binCount = bins.length
-      for (let y = 0; y < halfH; y += 1) {
-        const freqRatio = 1 - y / Math.max(1, halfH - 1)
-        const binIdx = Math.min(binCount - 1, Math.floor(freqRatio * (binCount - 1)))
-        const db = bins[binIdx]
-        const norm = Math.max(0, Math.min(1, (db - MIN_SPEC_DB) / (MAX_SPEC_DB - MIN_SPEC_DB)))
-        const lutIdx = Math.floor(Math.pow(norm, 0.92) * 255) * 3
-        const r = COLOR_LUT[lutIdx]
-        const g = COLOR_LUT[lutIdx + 1]
-        const b = COLOR_LUT[lutIdx + 2]
-        const rowOffset = y * 8
-        data[rowOffset] = r
-        data[rowOffset + 1] = g
-        data[rowOffset + 2] = b
-        data[rowOffset + 3] = 255
-        data[rowOffset + 4] = r
-        data[rowOffset + 5] = g
-        data[rowOffset + 6] = b
-        data[rowOffset + 7] = 255
-      }
+  const laneHeight = height / 2
+  const amplitude = laneHeight / 2 - 10
+  const drawLane = (peaks, middle, fill, idleFill) => {
+    const offset = count - peaks.length
+    for (let i = 0; i < count; i += 1) {
+      const peak = i >= offset ? peaks[i - offset] : 0
+      const half = Math.max(1, Math.pow(peak / reference, 0.7) * amplitude)
+      ctx.fillStyle = i >= offset ? fill : idleFill
+      ctx.fillRect(i * BAR_PITCH, middle - half, BAR_WIDTH, half * 2)
     }
-
-    paintColumn(this.columnRaw, rawBins)
-    paintColumn(this.columnClean, cleanBins)
-    bctx.putImageData(this.columnRaw, this.plotW - step, 0)
-    bctx.putImageData(this.columnClean, this.plotW - step, halfH + 2)
-    this.renderOverlay()
   }
+  const idle = color('--wave-raw-idle')
+  drawLane(raw, laneHeight / 2, color(emphasis === 'clean' ? '--wave-raw-idle' : '--wave-raw'), idle)
+  drawLane(
+    clean,
+    laneHeight * 1.5,
+    color(emphasis === 'raw' ? '--wave-clean-idle' : '--wave-clean'),
+    idle,
+  )
 
-  renderOverlay() {
-    const ctx = this.ctx
-    const w = this.width
-    const h = this.height
-    const halfH = Math.floor((h - 2) / 2)
-
-    ctx.fillStyle = '#0a0d12'
-    ctx.fillRect(0, 0, AXIS_WIDTH, h)
-    ctx.drawImage(this.bufferCanvas, AXIS_WIDTH, 0)
-
-    ctx.fillStyle = 'rgba(255,255,255,0.12)'
-    ctx.fillRect(0, halfH, w, 2)
-
-    ctx.fillStyle = '#f97316'
-    ctx.fillRect(AXIS_WIDTH, 0, 2, halfH)
-    ctx.fillStyle = '#10b981'
-    ctx.fillRect(AXIS_WIDTH, halfH + 2, 2, halfH)
-
-    const ticks = [24, 16, 8, 4, 0]
-    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace'
-    ctx.textAlign = 'right'
-    ctx.textBaseline = 'middle'
-
-    const drawHalfGuides = (topY, label, accent) => {
-      for (const khz of ticks) {
-        const rawY = topY + (1 - khz / 24) * (halfH - 1)
-        const labelY = Math.max(topY + 7, Math.min(topY + halfH - 7, rawY))
-        if (khz === 8) {
-          ctx.save()
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)'
-          ctx.setLineDash([5, 5])
-          ctx.lineWidth = 1
-          ctx.beginPath()
-          ctx.moveTo(AXIS_WIDTH, rawY)
-          ctx.lineTo(w, rawY)
-          ctx.stroke()
-          ctx.restore()
-
-          const tag = '8 kHz · 16 kHz models cut off here'
-          ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace'
-          const tw = ctx.measureText(tag).width + 10
-          ctx.fillStyle = 'rgba(8, 10, 14, 0.72)'
-          ctx.fillRect(w - tw - 8, rawY - 16, tw, 14)
-          ctx.fillStyle = 'rgba(243, 245, 248, 0.8)'
-          ctx.textAlign = 'right'
-          ctx.fillText(tag, w - 13, rawY - 9)
-        } else if (khz === 16 || khz === 4) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)'
-          ctx.lineWidth = 1
-          ctx.beginPath()
-          ctx.moveTo(AXIS_WIDTH, rawY)
-          ctx.lineTo(w, rawY)
-          ctx.stroke()
-        }
-        ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace'
-        ctx.textAlign = 'right'
-        ctx.fillStyle = khz === 8 ? '#e5e7eb' : '#667085'
-        ctx.fillText(`${khz}k`, AXIS_WIDTH - 6, labelY)
-      }
-
-      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace'
-      const lw = ctx.measureText(label).width + 12
-      ctx.fillStyle = 'rgba(8, 10, 14, 0.78)'
-      ctx.fillRect(AXIS_WIDTH + 8, topY + 8, lw, 18)
-      ctx.strokeStyle = accent
-      ctx.lineWidth = 1
-      ctx.strokeRect(AXIS_WIDTH + 8, topY + 8, lw, 18)
-      ctx.fillStyle = accent
-      ctx.textAlign = 'left'
-      ctx.fillText(label, AXIS_WIDTH + 14, topY + 17)
-    }
-
-    drawHalfGuides(0, 'RAW INPUT', '#fb923c')
-    drawHalfGuides(halfH + 2, 'TRILL CLEANED', '#34d399')
-
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)'
-    ctx.beginPath()
-    ctx.moveTo(AXIS_WIDTH + 0.5, 0)
-    ctx.lineTo(AXIS_WIDTH + 0.5, h)
-    ctx.stroke()
+  if (playhead !== undefined) {
+    ctx.fillStyle = color('--playhead')
+    ctx.fillRect(Math.min(width - 1, Math.round(playhead * (count * BAR_PITCH - 1))), 0, 1, height)
   }
 }
 
-let sharedPlaybackCtx = null
-function getPlaybackCtx() {
-  if (!sharedPlaybackCtx || sharedPlaybackCtx.state === 'closed') {
+function barCount(canvas) {
+  return Math.max(1, Math.floor((canvas.clientWidth - 12) / BAR_PITCH))
+}
+
+function setActiveTrack(card, track) {
+  for (const label of card.querySelectorAll('[data-track]')) {
+    label.classList.toggle('active', track === 'both' || label.dataset.track === track)
+  }
+}
+
+let playbackContext = null
+function getPlaybackContext() {
+  if (!playbackContext) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext
-    sharedPlaybackCtx = new AudioCtx()
+    playbackContext = new AudioCtx()
   }
-  return sharedPlaybackCtx
+  return playbackContext
 }
 
-const activePlayers = new Set()
+const players = []
 
-function createABPlayer(container) {
-  container.innerHTML = `
-    <div class="ab-header">
-      <div class="ab-title-wrap">
-        <span class="ab-title" data-role="title">Synced A/B Playback</span>
-        <span class="ab-align-badge" data-role="align"></span>
-      </div>
-      <div class="ab-segmented ab-switch-big" role="group" aria-label="Compare Raw vs Trill">
-        <button type="button" class="ab-opt" data-role="modeRaw" data-mode="raw">Raw</button>
-        <button type="button" class="ab-opt active" data-role="modeClean" data-mode="clean">Trill</button>
-      </div>
-    </div>
-    <div class="ab-waveform-wrap" data-role="waveWrap">
-      <canvas class="ab-waveform-canvas" data-role="waveCanvas" width="900" height="152"></canvas>
-    </div>
-    <div class="ab-controls">
-      <div class="ab-transport">
-        <button type="button" class="btn btn-sm btn-accent" data-role="playBtn">Play</button>
-        <button type="button" class="btn btn-sm btn-toggle" data-role="loopBtn">Loop: Off</button>
-        <span class="ab-time" data-role="timeText">00:00.00 / 00:00.00</span>
-      </div>
-      <div class="ab-downloads">
-        <button type="button" class="btn btn-sm btn-accent" data-role="dlCleanBtn">Download Clean WAV</button>
-        <button type="button" class="btn btn-sm" data-role="dlRawBtn">Download Raw WAV</button>
-      </div>
-    </div>
-  `
+function pauseAllPlayers() {
+  for (const player of players) player.pause()
+}
 
-  const q = (role) => container.querySelector(`[data-role="${role}"]`)
-  const titleEl = q('title')
-  const alignEl = q('align')
-  const modeRawBtn = q('modeRaw')
-  const modeCleanBtn = q('modeClean')
-  const waveWrap = q('waveWrap')
-  const waveCanvas = q('waveCanvas')
-  const playBtn = q('playBtn')
-  const loopBtn = q('loopBtn')
-  const timeText = q('timeText')
-  const dlCleanBtn = q('dlCleanBtn')
-  const dlRawBtn = q('dlRawBtn')
-  const waveCtx = waveCanvas.getContext('2d')
+function createPlayer(card) {
+  const role = (name) => card.querySelector(`[data-role="${name}"]`)
+  const canvas = role('canvas')
+  const playBtn = role('play')
+  const playIcon = playBtn.querySelector('use')
+  const playLabel = playBtn.querySelector('span')
+  const downloadBtn = role('download')
+  const timeText = role('time')
+  const sourceInputs = card.querySelectorAll('input[type="radio"][name$="-source"]')
 
-  let rawSamples = null
-  let cleanSamples = null
-  let rawBuffer = null
-  let cleanBuffer = null
-  let duration = 0
-  let baseName = 'trill-demo'
-  let mode = 'clean'
-  let loop = false
+  let take = null
+  let voices = null
+  let source = 'clean'
+  let position = 0
+  let startedAt = 0
   let playing = false
-  let offset = 0
-  let startCtxTime = 0
-  let rawSource = null
-  let cleanSource = null
-  let rawGain = null
-  let cleanGain = null
-  let rafId = 0
+  let resumeAfterDrag = false
   let dragging = false
-  let rawPeaks = []
-  let cleanPeaks = []
+  let playRequest = 0
+  let animationFrame = 0
+  let peaks = null
 
   const buildPeaks = (samples, count) => {
     const out = new Float32Array(count)
-    if (!samples || samples.length === 0) return out
     const step = samples.length / count
     for (let i = 0; i < count; i += 1) {
-      const start = Math.floor(i * step)
-      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * step)))
-      let peak = 0
-      for (let j = start; j < end; j += 1) {
-        const a = Math.abs(samples[j])
-        if (a > peak) peak = a
-      }
-      out[i] = peak
+      out[i] = peakOf(samples, Math.floor(i * step), Math.floor((i + 1) * step))
     }
     return out
   }
 
-  const drawWaveform = () => {
-    const rect = waveWrap.getBoundingClientRect()
-    const w = Math.max(240, Math.floor(rect.width))
-    const h = Math.max(110, Math.floor(rect.height))
-    const dpr = Math.min(2, window.devicePixelRatio || 1)
-    if (waveCanvas.width !== Math.floor(w * dpr) || waveCanvas.height !== Math.floor(h * dpr)) {
-      waveCanvas.width = Math.floor(w * dpr)
-      waveCanvas.height = Math.floor(h * dpr)
+  const render = () => {
+    if (!take) return
+    const count = barCount(canvas)
+    if (!peaks || peaks.count !== count) {
+      peaks = { count, raw: buildPeaks(take.raw, count), clean: buildPeaks(take.clean, count) }
     }
-    waveCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    waveCtx.fillStyle = '#07090c'
-    waveCtx.fillRect(0, 0, w, h)
-
-    if (rawPeaks.length !== w) {
-      rawPeaks = buildPeaks(rawSamples, w)
-      cleanPeaks = buildPeaks(cleanSamples, w)
-    }
-
-    const midTop = h * 0.27
-    const midBot = h * 0.73
-    const ampMax = h * 0.21
-
-    waveCtx.fillStyle = 'rgba(255,255,255,0.06)'
-    waveCtx.fillRect(0, h / 2, w, 1)
-    waveCtx.fillRect(0, midTop, w, 1)
-    waveCtx.fillRect(0, midBot, w, 1)
-
-    const rawActive = mode === 'raw'
-    const cleanActive = mode === 'clean'
-
-    for (let x = 0; x < w; x += 2) {
-      const rp = Math.min(1, rawPeaks[x] * 1.15)
-      const rh = Math.max(1.5, rp * ampMax)
-      waveCtx.fillStyle = rawActive ? 'rgba(249, 115, 22, 0.92)' : 'rgba(249, 115, 22, 0.32)'
-      waveCtx.fillRect(x, midTop - rh, 1.5, rh * 2)
-
-      const cp = Math.min(1, cleanPeaks[x] * 1.15)
-      const ch = Math.max(1.5, cp * ampMax)
-      waveCtx.fillStyle = cleanActive ? 'rgba(16, 185, 129, 0.95)' : 'rgba(16, 185, 129, 0.32)'
-      waveCtx.fillRect(x, midBot - ch, 1.5, ch * 2)
-    }
-
-    waveCtx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace'
-    waveCtx.fillStyle = rawActive ? '#fb923c' : 'rgba(251, 146, 60, 0.5)'
-    waveCtx.fillText('RAW', 9, 15)
-    waveCtx.fillStyle = cleanActive ? '#34d399' : 'rgba(52, 211, 153, 0.5)'
-    waveCtx.fillText('TRILL', 9, h / 2 + 15)
-
-    const frac = duration > 0 ? Math.max(0, Math.min(1, offset / duration)) : 0
-    const px = frac * w
-    waveCtx.fillStyle = 'rgba(255, 255, 255, 0.08)'
-    waveCtx.fillRect(0, 0, px, h)
-    waveCtx.fillStyle = '#ffffff'
-    waveCtx.fillRect(px - 1, 0, 2, h)
-  }
-
-  const updateTime = () => {
-    timeText.textContent = `${formatTimeLong(offset)} / ${formatTimeLong(duration)}`
-  }
-
-  const stopSources = () => {
-    if (rafId) {
-      cancelAnimationFrame(rafId)
-      rafId = 0
-    }
-    if (rawSource) {
-      rawSource.onended = null
-      try {
-        rawSource.stop()
-      } catch {}
-      rawSource.disconnect()
-      rawSource = null
-    }
-    if (cleanSource) {
-      try {
-        cleanSource.stop()
-      } catch {}
-      cleanSource.disconnect()
-      cleanSource = null
-    }
-    if (rawGain) {
-      rawGain.disconnect()
-      rawGain = null
-    }
-    if (cleanGain) {
-      cleanGain.disconnect()
-      cleanGain = null
+    drawTracks(canvas, { ...peaks, emphasis: source, playhead: position / take.duration })
+    const label = `${formatTime(position)} / ${formatTime(take.duration)}`
+    if (timeText.textContent !== label) {
+      timeText.textContent = label
+      canvas.setAttribute('aria-valuenow', position.toFixed(1))
+      canvas.setAttribute('aria-valuetext', label)
     }
   }
 
-  const pause = () => {
-    if (!playing) return
-    const ctx = getPlaybackCtx()
-    let elapsed = Math.max(0, ctx.currentTime - startCtxTime)
-    if (loop && duration > 0) {
-      elapsed %= duration
-    } else {
-      elapsed = Math.min(duration, elapsed)
-    }
-    offset = elapsed
-    playing = false
-    stopSources()
-    playBtn.textContent = 'Play'
-    updateTime()
-    drawWaveform()
+  const setPlaying = (next) => {
+    playing = next
+    playIcon.setAttribute('href', next ? '#icon-pause' : '#icon-play')
+    playLabel.textContent = next ? 'Pause' : 'Play'
   }
+
+  const stopVoices = () => {
+    cancelAnimationFrame(animationFrame)
+    if (!voices) return
+    const now = playbackContext.currentTime
+    for (const { node, gain } of Object.values(voices)) {
+      gain.gain.cancelScheduledValues(now)
+      gain.gain.setValueAtTime(gain.gain.value, now)
+      gain.gain.linearRampToValueAtTime(0, now + CROSSFADE_SECONDS)
+      node.onended = () => gain.disconnect()
+      node.stop(now + CROSSFADE_SECONDS)
+    }
+    voices = null
+  }
+
+  const currentPosition = () =>
+    Math.max(position, Math.min(take.duration, playbackContext.currentTime - startedAt))
 
   const tick = () => {
     if (!playing) return
-    const ctx = getPlaybackCtx()
-    const elapsed = ctx.currentTime - startCtxTime
-    if (loop && duration > 0) {
-      offset = elapsed % duration
+    position = currentPosition()
+    if (position >= take.duration) {
+      stopVoices()
+      setPlaying(false)
+      position = 0
     } else {
-      offset = Math.min(duration, elapsed)
-      if (offset >= duration) {
-        playing = false
-        stopSources()
-        offset = 0
-        playBtn.textContent = 'Play'
-        updateTime()
-        drawWaveform()
-        return
-      }
+      animationFrame = requestAnimationFrame(tick)
     }
-    updateTime()
-    drawWaveform()
-    rafId = requestAnimationFrame(tick)
+    render()
   }
 
-  const startFrom = async (posSeconds) => {
-    if (!rawBuffer || !cleanBuffer) return
-    for (const other of activePlayers) {
-      if (other !== player) other.pause()
-    }
-    const ctx = getPlaybackCtx()
-    if (ctx.state === 'suspended') {
-      await ctx.resume()
-    }
-    stopSources()
-    offset = Math.max(0, Math.min(duration - 0.001, posSeconds))
+  const pause = () => {
+    playRequest += 1
+    if (!playing) return
+    if (voices) position = currentPosition()
+    stopVoices()
+    setPlaying(false)
+    render()
+  }
 
-    rawSource = ctx.createBufferSource()
-    rawSource.buffer = rawBuffer
-    rawSource.loop = loop
-
-    cleanSource = ctx.createBufferSource()
-    cleanSource.buffer = cleanBuffer
-    cleanSource.loop = loop
-
-    rawGain = ctx.createGain()
-    cleanGain = ctx.createGain()
-    rawGain.gain.value = mode === 'raw' ? 1 : 0
-    cleanGain.gain.value = mode === 'clean' ? 1 : 0
-
-    rawSource.connect(rawGain)
-    cleanSource.connect(cleanGain)
-    rawGain.connect(ctx.destination)
-    cleanGain.connect(ctx.destination)
+  const play = async () => {
+    if (!take || playing) return
+    pauseAllPlayers()
+    const request = (playRequest += 1)
+    const ctx = getPlaybackContext()
+    if (ctx.state !== 'running') await ctx.resume()
+    if (request !== playRequest) return
 
     const when = ctx.currentTime + 0.01
-    startCtxTime = when - offset
-    rawSource.start(when, offset)
-    cleanSource.start(when, offset)
-
-    playing = true
-    playBtn.textContent = 'Pause'
-    rafId = requestAnimationFrame(tick)
-  }
-
-  const setMode = (nextMode) => {
-    mode = nextMode
-    modeRawBtn.classList.toggle('active', mode === 'raw')
-    modeCleanBtn.classList.toggle('active', mode === 'clean')
-    if (rawGain && cleanGain) {
-      const ctx = getPlaybackCtx()
-      const now = ctx.currentTime
-      rawGain.gain.cancelScheduledValues(now)
-      cleanGain.gain.cancelScheduledValues(now)
-      rawGain.gain.setValueAtTime(rawGain.gain.value, now)
-      cleanGain.gain.setValueAtTime(cleanGain.gain.value, now)
-      rawGain.gain.linearRampToValueAtTime(mode === 'raw' ? 1 : 0, now + 0.012)
-      cleanGain.gain.linearRampToValueAtTime(mode === 'clean' ? 1 : 0, now + 0.012)
+    voices = {}
+    for (const name of ['raw', 'clean']) {
+      const node = ctx.createBufferSource()
+      const gain = ctx.createGain()
+      node.buffer = take.buffers[name]
+      gain.gain.setValueAtTime(0, when)
+      gain.gain.linearRampToValueAtTime(name === source ? 1 : 0, when + CROSSFADE_SECONDS)
+      node.connect(gain).connect(ctx.destination)
+      node.start(when, position)
+      voices[name] = { node, gain }
     }
-    drawWaveform()
+    startedAt = when - position
+    setPlaying(true)
+    animationFrame = requestAnimationFrame(tick)
   }
 
-  const seekFromEvent = (event) => {
-    if (!duration) return
-    const rect = waveWrap.getBoundingClientRect()
-    const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)))
-    const target = frac * duration
-    if (playing) {
-      void startFrom(target)
-    } else {
-      offset = target
-      updateTime()
-      drawWaveform()
+  const setSource = (next) => {
+    source = next
+    if (voices) {
+      const now = playbackContext.currentTime
+      for (const [name, { gain }] of Object.entries(voices)) {
+        gain.gain.cancelScheduledValues(now)
+        gain.gain.setValueAtTime(gain.gain.value, now)
+        gain.gain.linearRampToValueAtTime(name === source ? 1 : 0, now + CROSSFADE_SECONDS)
+      }
     }
+    downloadBtn.title = `Download the ${source === 'raw' ? 'original' : 'Trill'} version`
+    setActiveTrack(card, source)
+    render()
   }
 
-  modeRawBtn.addEventListener('click', () => setMode('raw'))
-  modeCleanBtn.addEventListener('click', () => setMode('clean'))
+  const seek = (seconds) => {
+    const wasPlaying = playing
+    pause()
+    position = Math.max(0, Math.min(take.duration - 0.01, seconds))
+    render()
+    if (wasPlaying) void play()
+  }
+
+  const scrub = (event) => {
+    const bounds = canvas.getBoundingClientRect()
+    seek(((event.clientX - bounds.left) / (barCount(canvas) * BAR_PITCH)) * take.duration)
+  }
+
+  const endScrub = () => {
+    if (!dragging) return
+    dragging = false
+    if (resumeAfterDrag) void play()
+  }
 
   playBtn.addEventListener('click', () => {
-    if (playing) {
-      pause()
-    } else {
-      void startFrom(offset >= duration - 0.02 ? 0 : offset)
-    }
+    if (playing) pause()
+    else void play()
   })
-
-  loopBtn.addEventListener('click', () => {
-    loop = !loop
-    loopBtn.classList.toggle('active', loop)
-    loopBtn.textContent = loop ? 'Loop: On' : 'Loop: Off'
-    if (rawSource) rawSource.loop = loop
-    if (cleanSource) cleanSource.loop = loop
+  for (const input of sourceInputs) {
+    input.addEventListener('change', () => setSource(input.value))
+  }
+  downloadBtn.addEventListener('click', () => {
+    const suffix = source === 'raw' ? 'original' : 'trill'
+    downloadBlob(encodeWav(take[source], SAMPLE_RATE), `${take.name}-${suffix}.wav`)
   })
-
-  dlCleanBtn.addEventListener('click', () => {
-    if (!cleanSamples) return
-    downloadBlob(encodeWav(cleanSamples, SAMPLE_RATE), `${baseName}-trill-clean.wav`)
-  })
-
-  dlRawBtn.addEventListener('click', () => {
-    if (!rawSamples) return
-    downloadBlob(encodeWav(rawSamples, SAMPLE_RATE), `${baseName}-raw.wav`)
-  })
-
-  waveWrap.addEventListener('pointerdown', (event) => {
+  canvas.addEventListener('pointerdown', (event) => {
+    if (!take || event.button !== 0) return
     dragging = true
-    waveWrap.setPointerCapture(event.pointerId)
-    seekFromEvent(event)
+    resumeAfterDrag = playing
+    pause()
+    canvas.setPointerCapture(event.pointerId)
+    scrub(event)
   })
-  waveWrap.addEventListener('pointermove', (event) => {
-    if (!dragging) return
-    seekFromEvent(event)
+  canvas.addEventListener('pointermove', (event) => {
+    if (dragging) scrub(event)
   })
-  waveWrap.addEventListener('pointerup', () => {
-    dragging = false
-  })
-  waveWrap.addEventListener('pointercancel', () => {
-    dragging = false
+  canvas.addEventListener('pointerup', endScrub)
+  canvas.addEventListener('pointercancel', endScrub)
+  canvas.addEventListener('keydown', (event) => {
+    if (!take) return
+    const steps = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }
+    if (event.key in steps) seek(position + steps[event.key])
+    else if (event.key === 'Home') seek(0)
+    else if (event.key === 'End') seek(take.duration)
+    else if (event.key === ' ') playBtn.click()
+    else return
+    event.preventDefault()
   })
 
   const player = {
     pause,
-    redraw() {
-      if (rawSamples) drawWaveform()
+    render,
+    get loaded() {
+      return take !== null
     },
-    load({ raw, clean, title, alignLabel, fileBaseName }) {
+    load({ raw, clean, name }) {
       pause()
-      rawSamples = raw
-      cleanSamples = clean
-      baseName = fileBaseName || 'trill-demo'
-      titleEl.textContent = title || 'Synced A/B Playback'
-      alignEl.textContent = alignLabel || ''
-      const ctx = getPlaybackCtx()
-      const len = Math.max(1, Math.min(raw.length, clean.length))
-      rawBuffer = ctx.createBuffer(1, len, SAMPLE_RATE)
-      cleanBuffer = ctx.createBuffer(1, len, SAMPLE_RATE)
-      rawBuffer.copyToChannel(raw.subarray(0, len), 0)
-      cleanBuffer.copyToChannel(clean.subarray(0, len), 0)
-      duration = len / SAMPLE_RATE
-      offset = 0
-      rawPeaks = []
-      cleanPeaks = []
-      container.hidden = false
-      updateTime()
-      drawWaveform()
+      const ctx = getPlaybackContext()
+      const length = Math.min(raw.length, clean.length)
+      const buffers = {}
+      for (const [track, samples] of [['raw', raw], ['clean', clean]]) {
+        buffers[track] = ctx.createBuffer(1, length, SAMPLE_RATE)
+        buffers[track].copyToChannel(samples.subarray(0, length), 0)
+      }
+      take = { raw, clean, name, buffers, duration: length / SAMPLE_RATE }
+      position = 0
+      peaks = null
+      timeText.textContent = ''
+      canvas.tabIndex = 0
+      canvas.setAttribute('role', 'slider')
+      canvas.setAttribute('aria-label', 'Playback position')
+      canvas.setAttribute('aria-valuemin', '0')
+      canvas.setAttribute('aria-valuemax', take.duration.toFixed(1))
+      setSource(source)
+    },
+    unload() {
+      pause()
+      take = null
+      timeText.textContent = ''
+      canvas.removeAttribute('tabindex')
+      canvas.removeAttribute('role')
+      setActiveTrack(card, 'both')
     },
   }
-
-  activePlayers.add(player)
+  players.push(player)
   return player
 }
 
-const spectrogram = new SpectrogramView(dom.spectrogramCanvas)
-const micPlayer = createABPlayer(dom.micAbCard)
-const filePlayer = createABPlayer(dom.fileAbCard)
+const micPlayer = createPlayer(dom.micCard)
+const filePlayer = createPlayer(dom.fileCard)
+const micCanvas = dom.micCard.querySelector('canvas')
+const micReadout = dom.micCard.querySelector('[data-role="readout"]')
+const fileReadout = dom.fileCard.querySelector('[data-role="readout"]')
 
-let micState = {
-  active: false,
-  context: null,
-  stream: null,
-  source: null,
-  rawBus: null,
-  cleanBus: null,
-  worklet: null,
-  recorderNode: null,
-  silentSink: null,
-  noiseInjector: null,
-  rawAnalyser: null,
-  cleanAnalyser: null,
-  monitorRawGain: null,
-  monitorCleanGain: null,
-  rafId: 0,
-  timerId: 0,
-  startedAt: 0,
-  rawChunks: [],
-  cleanChunks: [],
-  monitorMode: 'clean',
-  rawPeak: MIN_METER_DB,
-  cleanPeak: MIN_METER_DB,
-  smoothedDelta: 0,
-}
+const noise = { mode: 'off', level: Number(dom.noiseLevel.value) / 100 }
+let engineReadout = '48 kHz'
+let monitoring = false
+let session = null
+let live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
 
-let currentNoiseMode = 'off'
-let currentNoiseLevel = Number(dom.noiseLevelSlider.value) / 100
-
-function updateMonitorGains() {
-  if (!micState.context || !micState.monitorRawGain || !micState.monitorCleanGain) return
-  const enabled = dom.monitorToggle.checked
-  const now = micState.context.currentTime
-  const rawTarget = enabled && micState.monitorMode === 'raw' ? 1 : 0
-  const cleanTarget = enabled && micState.monitorMode === 'clean' ? 1 : 0
-  micState.monitorRawGain.gain.setTargetAtTime(rawTarget, now, 0.015)
-  micState.monitorCleanGain.gain.setTargetAtTime(cleanTarget, now, 0.015)
-}
-
-function setLiveMonitorMode(nextMode) {
-  micState.monitorMode = nextMode
-  dom.liveModeRawBtn.classList.toggle('active', nextMode === 'raw')
-  dom.liveModeCleanBtn.classList.toggle('active', nextMode === 'clean')
-  updateMonitorGains()
-}
-
-function resetMeters() {
-  dom.rawMeterFill.style.height = '0%'
-  dom.rawMeterPeak.style.bottom = '0%'
-  dom.rawDbText.textContent = '−∞ dB'
-  dom.cleanMeterFill.style.height = '0%'
-  dom.cleanMeterPeak.style.bottom = '0%'
-  dom.cleanDbText.textContent = '−∞ dB'
-  dom.suppressionValue.textContent = '−0.0 dB'
-  dom.suppressionBar.style.width = '0%'
-  micState.rawPeak = MIN_METER_DB
-  micState.cleanPeak = MIN_METER_DB
-  micState.smoothedDelta = 0
-}
-
-function setMicUiActive(active) {
-  dom.micToggleBtn.dataset.recording = active ? 'true' : 'false'
-  dom.micToggleLabel.textContent = active ? 'Stop' : 'Start Mic & Record'
-  dom.recIndicator.dataset.active = active ? 'true' : 'false'
-}
-
-async function startMic() {
-  clearError()
-  micPlayer.pause()
-  filePlayer.pause()
-
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showError('Microphone capture is not supported in this browser or context (HTTPS or localhost required).')
+function renderMic() {
+  if (micPlayer.loaded) {
+    micPlayer.render()
     return
   }
+  const count = barCount(micCanvas)
+  drawTracks(micCanvas, { raw: live.raw.slice(-count), clean: live.clean.slice(-count), count })
+}
 
-  dom.micToggleBtn.disabled = true
-  dom.micToggleLabel.textContent = 'Starting...'
+function micReadoutText(reductionDb) {
+  if (reductionDb < 1) return engineReadout
+  return `${engineReadout} · −${Math.round(reductionDb)} dB background noise`
+}
 
-  let ctx = null
-  let stream = null
-  let worklet = null
-  let recorderNode = null
-  let noiseInjector = null
+function setMicView(view) {
+  const recording = view === 'recording'
+  dom.captureControls.hidden = view === 'review'
+  dom.reviewControls.hidden = view !== 'review'
+  dom.micHint.hidden = view !== 'idle'
+  dom.recordBtn.disabled = view === 'busy'
+  dom.recordLabel.textContent = recording ? 'Stop' : 'Record'
+  dom.recordTimer.hidden = !recording
+  if (recording) dom.recordTimer.textContent = formatTime(0)
+}
 
+function updateMonitor() {
+  dom.monitorBtn.setAttribute('aria-pressed', String(monitoring))
+  if (session) {
+    session.monitorGain.gain.setTargetAtTime(monitoring ? 1 : 0, session.context.currentTime, 0.015)
+  }
+}
+
+function describeMicError(error) {
+  if (error.name === 'NotAllowedError') {
+    return 'Microphone access is blocked. Allow it in your browser’s site settings, then try again.'
+  }
+  if (error.name === 'NotFoundError') return 'No microphone found. Connect one, then try again.'
+  if (error.name === 'NotReadableError') {
+    return 'The microphone is in use by another app. Close it, then try again.'
+  }
+  return `Couldn’t start recording. ${error.message || ''}`.trim()
+}
+
+async function openMicrophone() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('This browser can only record on HTTPS or localhost.')
+  }
   try {
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          channelCount: 1,
-        },
-      })
-    } catch {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    }
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      },
+    })
+  } catch (error) {
+    if (error.name !== 'OverconstrainedError') throw error
+    return navigator.mediaDevices.getUserMedia({ audio: true })
+  }
+}
 
+function closeSession({ context, stream, worklet, recorder, injector }) {
+  if (recorder) {
+    recorder.port.postMessage({ type: 'dispose' })
+    recorder.disconnect()
+  }
+  if (injector) injector.dispose()
+  if (worklet) worklet.dispose()
+  if (stream) {
+    for (const track of stream.getTracks()) {
+      track.onended = null
+      track.stop()
+    }
+  }
+  if (context) void context.close()
+}
+
+function onRecordedChunk(raw, clean) {
+  live.raw.push(peakOf(raw, 0, raw.length))
+  live.clean.push(peakOf(clean, 0, clean.length))
+  live.rawPowers.push(powerOf(raw, 0, raw.length))
+  live.cleanPowers.push(powerOf(clean, 0, clean.length))
+  renderMic()
+
+  const elapsed = formatTime((session.rawChunks.length * raw.length) / SAMPLE_RATE)
+  if (dom.recordTimer.textContent === elapsed) return
+  dom.recordTimer.textContent = elapsed
+  micReadout.textContent = micReadoutText(
+    noiseReductionDb(
+      live.rawPowers.slice(-LIVE_NOISE_WINDOW - 1, -1),
+      live.cleanPowers.slice(-LIVE_NOISE_WINDOW),
+    ),
+  )
+}
+
+async function startRecording() {
+  setError(dom.micError, '')
+  pauseAllPlayers()
+  dom.recordAgainBtn.disabled = true
+  if (!micPlayer.loaded) setMicView('busy')
+
+  const next = { rawChunks: [], cleanChunks: [] }
+  try {
+    next.stream = await openMicrophone()
     const AudioCtx = window.AudioContext || window.webkitAudioContext
-    ctx = new AudioCtx({ sampleRate: SAMPLE_RATE })
-    if (ctx.state === 'suspended') {
-      await ctx.resume()
-    }
-    if (ctx.sampleRate !== SAMPLE_RATE) {
-      throw new Error(
-        `AudioContext opened at ${ctx.sampleRate} Hz, but Trill requires ${SAMPLE_RATE} Hz.`,
-      )
+    const context = new AudioCtx({ sampleRate: SAMPLE_RATE })
+    next.context = context
+    if (context.state === 'suspended') await context.resume()
+    if (context.sampleRate !== SAMPLE_RATE) {
+      throw new Error(`Trill needs 48 kHz audio, but this device opened at ${context.sampleRate} Hz.`)
     }
 
-    setEngineStatus('loading', 'Initializing...')
-    const [, loadedWorklet] = await Promise.all([
-      ctx.audioWorklet.addModule(RECORDER_WORKLET_URL),
-      createTrillWorklet(ctx, { baseUrl: ASSETS_BASE_URL, bypassUntilReady: false }),
+    const [, worklet] = await Promise.all([
+      context.audioWorklet.addModule(RECORDER_WORKLET_URL),
+      createTrillWorklet(context, { baseUrl: ASSETS_BASE_URL, bypassUntilReady: false }),
     ])
-    worklet = loadedWorklet
+    next.worklet = worklet
     await worklet.ready
-    setEngineStatus('ready', 'Ready')
 
-    const source = ctx.createMediaStreamSource(stream)
-    const rawBus = ctx.createGain()
-    const cleanBus = ctx.createGain()
-    const rawAnalyser = ctx.createAnalyser()
-    const cleanAnalyser = ctx.createAnalyser()
-    rawAnalyser.fftSize = 2048
-    cleanAnalyser.fftSize = 2048
-    rawAnalyser.smoothingTimeConstant = 0.12
-    cleanAnalyser.smoothingTimeConstant = 0.12
-
-    const monitorRawGain = ctx.createGain()
-    const monitorCleanGain = ctx.createGain()
-    monitorRawGain.gain.value = 0
-    monitorCleanGain.gain.value = 0
-
-    const silentSink = ctx.createGain()
-    silentSink.gain.value = 0
-
-    recorderNode = new AudioWorkletNode(ctx, RECORDER_PROCESSOR_NAME, {
+    next.recorder = new AudioWorkletNode(context, RECORDER_PROCESSOR_NAME, {
       numberOfInputs: 2,
       numberOfOutputs: 1,
       outputChannelCount: [1],
     })
+    next.injector = createNoiseInjector(context)
+    next.injector.setMode(noise.mode)
+    next.injector.setLevel(noise.level)
+    next.monitorGain = context.createGain()
+    next.monitorGain.gain.value = 0
 
-    noiseInjector = createNoiseInjector(ctx)
-    noiseInjector.setMode(currentNoiseMode)
-    noiseInjector.setLevel(currentNoiseLevel)
-
-    source.connect(rawBus)
-    noiseInjector.output.connect(rawBus)
-    rawBus.connect(rawAnalyser)
+    const rawBus = context.createGain()
+    rawBus.channelCount = 1
+    rawBus.channelCountMode = 'explicit'
+    context.createMediaStreamSource(next.stream).connect(rawBus)
+    next.injector.output.connect(rawBus)
     rawBus.connect(worklet.node)
-    worklet.node.connect(cleanBus)
-    cleanBus.connect(cleanAnalyser)
+    rawBus.connect(next.recorder, 0, 0)
+    worklet.node.connect(next.recorder, 0, 1)
+    worklet.node.connect(next.monitorGain)
+    next.monitorGain.connect(context.destination)
+    next.recorder.connect(context.destination)
 
-    rawBus.connect(recorderNode, 0, 0)
-    cleanBus.connect(recorderNode, 0, 1)
-    recorderNode.connect(silentSink)
-    silentSink.connect(ctx.destination)
-
-    rawBus.connect(monitorRawGain)
-    cleanBus.connect(monitorCleanGain)
-    monitorRawGain.connect(ctx.destination)
-    monitorCleanGain.connect(ctx.destination)
-
-    const rawChunks = []
-    const cleanChunks = []
-    recorderNode.port.onmessage = (event) => {
-      const data = event.data
-      if (data && data.type === 'chunk') {
-        rawChunks.push(data.raw)
-        cleanChunks.push(data.clean)
-      }
+    next.recorder.port.onmessage = (event) => {
+      if (event.data?.type !== 'chunk') return
+      const { raw, clean } = event.data
+      next.rawChunks.push(raw)
+      next.cleanChunks.push(clean)
+      if (session === next) onRecordedChunk(raw, clean)
     }
+    for (const track of next.stream.getTracks()) track.onended = () => void stopRecording()
 
-    micState = {
-      ...micState,
-      active: true,
-      context: ctx,
-      stream,
-      source,
-      rawBus,
-      cleanBus,
-      worklet,
-      recorderNode,
-      silentSink,
-      noiseInjector,
-      rawAnalyser,
-      cleanAnalyser,
-      monitorRawGain,
-      monitorCleanGain,
-      startedAt: performance.now(),
-      rawChunks,
-      cleanChunks,
-      rawPeak: MIN_METER_DB,
-      cleanPeak: MIN_METER_DB,
-      smoothedDelta: 0,
-    }
-
-    updateMonitorGains()
-    spectrogram.clear()
-    recorderNode.port.postMessage({ type: 'start' })
-
-    const rawFreq = new Float32Array(rawAnalyser.frequencyBinCount)
-    const cleanFreq = new Float32Array(cleanAnalyser.frequencyBinCount)
-    const rawTime = new Float32Array(rawAnalyser.fftSize)
-    const cleanTime = new Float32Array(cleanAnalyser.fftSize)
-
-    const renderLoop = () => {
-      if (!micState.active) return
-      rawAnalyser.getFloatFrequencyData(rawFreq)
-      cleanAnalyser.getFloatFrequencyData(cleanFreq)
-      spectrogram.pushFrame(rawFreq, cleanFreq)
-
-      rawAnalyser.getFloatTimeDomainData(rawTime)
-      cleanAnalyser.getFloatTimeDomainData(cleanTime)
-      const inDb = computeRmsDb(rawTime)
-      const outDb = computeRmsDb(cleanTime)
-
-      const rawPct = Math.max(0, Math.min(100, ((inDb - MIN_METER_DB) / -MIN_METER_DB) * 100))
-      const cleanPct = Math.max(0, Math.min(100, ((outDb - MIN_METER_DB) / -MIN_METER_DB) * 100))
-
-      micState.rawPeak = Math.max(inDb, micState.rawPeak - 0.65)
-      micState.cleanPeak = Math.max(outDb, micState.cleanPeak - 0.65)
-      const rawPeakPct = Math.max(0, Math.min(100, ((micState.rawPeak - MIN_METER_DB) / -MIN_METER_DB) * 100))
-      const cleanPeakPct = Math.max(0, Math.min(100, ((micState.cleanPeak - MIN_METER_DB) / -MIN_METER_DB) * 100))
-
-      dom.rawMeterFill.style.height = `${rawPct.toFixed(1)}%`
-      dom.rawMeterPeak.style.bottom = `${rawPeakPct.toFixed(1)}%`
-      dom.rawDbText.textContent = formatDb(inDb)
-
-      dom.cleanMeterFill.style.height = `${cleanPct.toFixed(1)}%`
-      dom.cleanMeterPeak.style.bottom = `${cleanPeakPct.toFixed(1)}%`
-      dom.cleanDbText.textContent = formatDb(outDb)
-
-      const targetDelta = inDb > -56 ? Math.max(0, inDb - outDb) : 0
-      micState.smoothedDelta = micState.smoothedDelta * 0.8 + targetDelta * 0.2
-      dom.suppressionValue.textContent = `−${micState.smoothedDelta.toFixed(1)} dB`
-      dom.suppressionBar.style.width = `${Math.min(100, (micState.smoothedDelta / 30) * 100).toFixed(1)}%`
-
-      micState.rafId = requestAnimationFrame(renderLoop)
-    }
-
-    micState.timerId = window.setInterval(() => {
-      if (!micState.active) return
-      dom.recTimer.textContent = formatTimer((performance.now() - micState.startedAt) / 1000)
-    }, 100)
-    micState.rafId = requestAnimationFrame(renderLoop)
-
-    setMicUiActive(true)
-  } catch (err) {
-    if (noiseInjector) noiseInjector.dispose()
-    if (recorderNode) {
-      recorderNode.port.postMessage({ type: 'dispose' })
-      recorderNode.disconnect()
-    }
-    if (worklet) worklet.dispose()
-    if (stream) {
-      for (const track of stream.getTracks()) track.stop()
-    }
-    if (ctx) void ctx.close()
-    setMicUiActive(false)
-    showError(err && err.message ? err.message : 'Unable to start microphone studio.')
-    void loadAssetsOnce().then(() => setEngineStatus('ready', 'Ready')).catch(() => {})
+    const refocus = document.activeElement === document.body || document.activeElement === dom.recordAgainBtn
+    session = next
+    live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
+    micPlayer.unload()
+    micReadout.textContent = engineReadout
+    setMicView('recording')
+    if (refocus) dom.recordBtn.focus({ preventScroll: true })
+    updateMonitor()
+    renderMic()
+    next.recorder.port.postMessage({ type: 'start' })
+  } catch (error) {
+    session = null
+    closeSession(next)
+    setMicView(micPlayer.loaded ? 'review' : 'idle')
+    setError(dom.micError, describeMicError(error))
   } finally {
-    dom.micToggleBtn.disabled = false
+    dom.recordAgainBtn.disabled = false
   }
 }
 
-async function stopMic() {
-  if (!micState.active) return
-  micState.active = false
-  dom.micToggleBtn.disabled = true
-  cancelAnimationFrame(micState.rafId)
-  clearInterval(micState.timerId)
-
-  const {
-    context,
-    stream,
-    source,
-    rawBus,
-    cleanBus,
-    worklet,
-    recorderNode,
-    silentSink,
-    noiseInjector,
-    rawChunks,
-    cleanChunks,
-  } = micState
+async function stopRecording() {
+  if (!session) return
+  const finished = session
+  session = null
+  setMicView('busy')
 
   await new Promise((resolve) => {
     const fallback = setTimeout(resolve, 250)
-    const prev = recorderNode.port.onmessage
-    recorderNode.port.onmessage = (event) => {
-      if (prev) prev(event)
-      if (event.data && event.data.type === 'stopped') {
-        clearTimeout(fallback)
-        resolve()
-      }
+    const collect = finished.recorder.port.onmessage
+    finished.recorder.port.onmessage = (event) => {
+      collect(event)
+      if (event.data?.type !== 'stopped') return
+      clearTimeout(fallback)
+      resolve()
     }
-    recorderNode.port.postMessage({ type: 'stop' })
+    finished.recorder.port.postMessage({ type: 'stop' })
   })
+  closeSession(finished)
 
-  recorderNode.port.postMessage({ type: 'dispose' })
-  if (noiseInjector) noiseInjector.dispose()
-  if (source) source.disconnect()
-  if (rawBus) rawBus.disconnect()
-  if (cleanBus) cleanBus.disconnect()
-  if (worklet) worklet.dispose()
-  recorderNode.disconnect()
-  if (silentSink) silentSink.disconnect()
-  if (stream) {
-    for (const track of stream.getTracks()) track.stop()
-  }
-  if (context) {
-    void context.close()
+  const raw = concatChunks(finished.rawChunks)
+  const clean = concatChunks(finished.cleanChunks)
+  const usable = Math.min(raw.length, clean.length) - WORKLET_DELAY_SAMPLES
+  if (usable < SAMPLE_RATE / 10) {
+    live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
+    setMicView('idle')
+    renderMic()
+    setError(dom.micError, 'That was too short to compare. Record for at least a second.')
+    return
   }
 
-  micState.context = null
-  micState.stream = null
-  micState.worklet = null
-  micState.recorderNode = null
-  micState.noiseInjector = null
-  micState.monitorRawGain = null
-  micState.monitorCleanGain = null
-
-  setMicUiActive(false)
-  resetMeters()
-  dom.micToggleBtn.disabled = false
-
-  const rawFull = concatChunks(rawChunks)
-  const cleanFull = concatChunks(cleanChunks)
-  if (rawFull.length === 0) return
-
-  let rawAligned = rawFull
-  let cleanAligned = cleanFull
-  let alignLabel = 'untrimmed · short take'
-  if (rawFull.length > WORKLET_DELAY_SAMPLES && cleanFull.length > WORKLET_DELAY_SAMPLES) {
-    const usable = Math.min(rawFull.length, cleanFull.length) - WORKLET_DELAY_SAMPLES
-    rawAligned = rawFull.subarray(0, usable)
-    cleanAligned = cleanFull.subarray(WORKLET_DELAY_SAMPLES, WORKLET_DELAY_SAMPLES + usable)
-    alignLabel = 'aligned · −40 ms (1920 smp)'
+  const take = {
+    raw: raw.subarray(0, usable),
+    clean: clean.subarray(WORKLET_DELAY_SAMPLES, WORKLET_DELAY_SAMPLES + usable),
   }
-
-  micPlayer.load({
-    raw: rawAligned,
-    clean: cleanAligned,
-    title: 'Live Recording — Synced A/B',
-    alignLabel,
-    fileBaseName: 'trill-mic-take',
-  })
+  setMicView('review')
+  micPlayer.load({ ...take, name: 'recording' })
+  micReadout.textContent = micReadoutText(
+    noiseReductionDb(framePowers(take.raw), framePowers(take.clean)),
+  )
+  dom.reviewControls.querySelector('[data-role="play"]').focus({ preventScroll: true })
 }
 
-async function handleAudioFile(file) {
-  if (!file) return
-  clearError()
-  filePlayer.pause()
+const dropPrompt = dom.dropText.innerHTML
+let processingFile = false
 
-  dom.fileProgress.hidden = false
-  dom.fileSpeedBanner.hidden = true
-  dom.fileProgressLabel.textContent = `Decoding ${file.name} and resampling to 48 kHz...`
-  dom.fileProgressPct.textContent = '0%'
-  dom.fileProgressFill.style.width = '5%'
+async function processFile(file) {
+  if (!file || processingFile) return
+  processingFile = true
+  dom.chooseBtn.disabled = true
+  setError(dom.fileError, '')
+  filePlayer.pause()
+  dom.dropText.textContent = `Reading ${file.name}`
 
   try {
-    const [raw48k, assets] = await Promise.all([decodeTo48kMono(file), loadAssetsOnce()])
-    dom.fileProgressLabel.textContent = `Running ${activeWasmFile} frame-by-frame...`
-
-    const result = await processWithWasm(raw48k, assets.wasmBytes, assets.weightsBytes, (frac) => {
-      const pct = Math.round(frac * 100)
-      dom.fileProgressPct.textContent = `${pct}%`
-      dom.fileProgressFill.style.width = `${Math.max(5, pct)}%`
+    const [raw, assets] = await Promise.all([
+      decodeTo48kMono(file).catch(() => {
+        throw new Error(`Couldn’t read ${file.name}. Try a WAV, MP3 or M4A file.`)
+      }),
+      loadAssetsOnce(),
+    ])
+    const result = await processWithWasm(raw, assets.wasmBytes, assets.weightsBytes, (fraction) => {
+      dom.dropText.textContent = `Processing ${file.name} · ${Math.round(fraction * 100)}%`
     })
-
-    const computeSec = result.computeMs / 1000
-    const rtx = computeSec > 0 ? result.durationSec / computeSec : 0
-    const msPerFrame = result.nFrames > 0 ? result.computeMs / result.nFrames : 0
-
-    dom.fileProgress.hidden = true
-    dom.fileSpeedBanner.hidden = false
-    dom.fileSpeedPrimary.textContent = `Processed ${result.durationSec.toFixed(2)}s in ${computeSec.toFixed(2)}s — ${rtx.toFixed(1)}× real time · ${msPerFrame.toFixed(2)} ms/frame`
-    dom.fileSpeedMeta.textContent = `${activeWasmFile} · ${result.nFrames} frames · 48 kHz mono`
-
-    const baseName = file.name.replace(/\.[^.]+$/, '') || 'audio'
-    filePlayer.load({
-      raw: raw48k,
-      clean: result.cleaned,
-      title: `${file.name} — Synced A/B`,
-      alignLabel: 'aligned · −30 ms (1440 smp)',
-      fileBaseName: baseName,
-    })
-  } catch (err) {
-    dom.fileProgress.hidden = true
-    showError(err && err.message ? err.message : 'Failed to process audio file.')
+    const seconds = result.computeMs / 1000
+    const speed = result.durationSec / Math.max(seconds, 0.001)
+    dom.fileCard.hidden = false
+    filePlayer.load({ raw, clean: result.cleaned, name: file.name.replace(/\.[^.]+$/, '') || 'audio' })
+    fileReadout.textContent = `${result.durationSec.toFixed(1)} s processed in ${seconds.toFixed(2)} s · ${speed.toFixed(1)}× real-time · ${(result.computeMs / result.nFrames).toFixed(2)} ms/frame`
+    dom.dropText.textContent = file.name
+  } catch (error) {
+    dom.dropText.innerHTML = dropPrompt
+    dom.fileCard.hidden = true
+    setError(dom.fileError, error.message || 'Couldn’t process that file.')
+  } finally {
+    processingFile = false
+    dom.chooseBtn.disabled = false
   }
 }
 
-dom.backendPill.dataset.simd = useSimd ? 'true' : 'false'
-dom.backendText.textContent = useSimd ? 'WASM SIMD' : 'WASM Scalar'
-
-dom.dismissErrorBtn.addEventListener('click', clearError)
-
-dom.micToggleBtn.addEventListener('click', () => {
-  if (micState.active) {
-    void stopMic()
-  } else {
-    void startMic()
+async function prepareEngine() {
+  try {
+    const { wasmBytes, weightsBytes } = await loadAssetsOnce()
+    const probe = new Float32Array(SAMPLE_RATE / 2)
+    for (let i = 0; i < probe.length; i += 1) probe[i] = (Math.random() - 0.5) * 0.02
+    await processWithWasm(probe, wasmBytes, weightsBytes)
+    const { computeMs, nFrames } = await processWithWasm(probe, wasmBytes, weightsBytes)
+    engineReadout = `48 kHz · ${(computeMs / nFrames).toFixed(1)} ms/frame`
+    if (!session && !micPlayer.loaded) micReadout.textContent = engineReadout
+    setStatus('ready', `Ready · ${engineLabel}`)
+  } catch {
+    setStatus('error', 'Couldn’t load')
+    setError(dom.micError, 'Couldn’t load the Trill engine. Check your connection, then reload the page.')
   }
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme
+  const dark = theme === 'dark'
+  dom.themeToggle.setAttribute('aria-label', dark ? 'Use light theme' : 'Use dark theme')
+  dom.themeToggle.querySelector('use').setAttribute('href', dark ? '#icon-sun' : '#icon-moon')
+  renderMic()
+  filePlayer.render()
+}
+
+function readSavedTheme() {
+  try {
+    return localStorage.getItem('trill-theme') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
+dom.themeToggle.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+  applyTheme(next)
+  try {
+    localStorage.setItem('trill-theme', next)
+  } catch {}
 })
 
-dom.monitorToggle.addEventListener('change', updateMonitorGains)
-dom.liveModeRawBtn.addEventListener('click', () => setLiveMonitorMode('raw'))
-dom.liveModeCleanBtn.addEventListener('click', () => setLiveMonitorMode('clean'))
-
-dom.noiseTypeGroup.addEventListener('click', (event) => {
-  const btn = event.target.closest('.seg-btn')
-  if (!btn) return
-  currentNoiseMode = btn.dataset.noise || 'off'
-  for (const el of dom.noiseTypeGroup.querySelectorAll('.seg-btn')) {
-    el.classList.toggle('active', el === btn)
-  }
-  if (micState.noiseInjector) {
-    micState.noiseInjector.setMode(currentNoiseMode)
-  }
+dom.recordBtn.addEventListener('click', () => void (session ? stopRecording() : startRecording()))
+dom.recordAgainBtn.addEventListener('click', () => void startRecording())
+dom.monitorBtn.addEventListener('click', () => {
+  monitoring = !monitoring
+  updateMonitor()
 })
 
-dom.noiseLevelSlider.addEventListener('input', () => {
-  const val = Number(dom.noiseLevelSlider.value)
-  currentNoiseLevel = val / 100
-  dom.noiseLevelReadout.textContent = `${val}%`
-  if (micState.noiseInjector) {
-    micState.noiseInjector.setLevel(currentNoiseLevel)
-  }
+dom.noiseTabs.addEventListener('change', (event) => {
+  noise.mode = event.target.value
+  dom.noiseLevel.hidden = noise.mode === 'off'
+  if (session) session.injector.setMode(noise.mode)
+})
+dom.noiseLevel.addEventListener('input', () => {
+  noise.level = Number(dom.noiseLevel.value) / 100
+  dom.noiseLevel.style.setProperty('--fill', `${dom.noiseLevel.value}%`)
+  if (session) session.injector.setLevel(noise.level)
 })
 
-dom.dropzone.addEventListener('click', () => dom.fileInput.click())
-dom.dropzone.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' || event.key === ' ') {
-    event.preventDefault()
-    dom.fileInput.click()
-  }
-})
-
+dom.chooseBtn.addEventListener('click', () => dom.fileInput.click())
 dom.fileInput.addEventListener('change', () => {
-  const file = dom.fileInput.files && dom.fileInput.files[0]
-  if (file) void handleAudioFile(file)
+  void processFile(dom.fileInput.files[0])
   dom.fileInput.value = ''
 })
-
-for (const evName of ['dragenter', 'dragover']) {
-  dom.dropzone.addEventListener(evName, (event) => {
-    event.preventDefault()
-    dom.dropzone.classList.add('dragging')
-  })
-}
-
-for (const evName of ['dragleave', 'drop']) {
-  dom.dropzone.addEventListener(evName, (event) => {
-    event.preventDefault()
-    dom.dropzone.classList.remove('dragging')
-  })
-}
-
-dom.dropzone.addEventListener('drop', (event) => {
-  const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0]
-  if (file) void handleAudioFile(file)
+window.addEventListener('dragover', (event) => {
+  event.preventDefault()
+  dom.drop.classList.add('dragging')
+})
+window.addEventListener('dragleave', (event) => {
+  if (!event.relatedTarget) dom.drop.classList.remove('dragging')
+})
+window.addEventListener('drop', (event) => {
+  event.preventDefault()
+  dom.drop.classList.remove('dragging')
+  void processFile(event.dataTransfer.files[0])
 })
 
-window.addEventListener('resize', () => {
-  spectrogram.resize()
-  micPlayer.redraw()
-  filePlayer.redraw()
-})
+new ResizeObserver(renderMic).observe(micCanvas)
+new ResizeObserver(() => filePlayer.render()).observe(dom.fileCard.querySelector('canvas'))
 
-loadAssetsOnce()
-  .then(() => {
-    setEngineStatus('ready', 'Ready')
-  })
-  .catch((err) => {
-    setEngineStatus('error', 'Load Error')
-    showError(err && err.message ? err.message : 'Failed to preload Trill WASM assets.')
-  })
+setActiveTrack(dom.micCard, 'both')
+applyTheme(readSavedTheme())
+void prepareEngine()
