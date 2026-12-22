@@ -29,6 +29,7 @@
     "build": "tsc -p tsconfig.json",
     "build:wasm": "node rust/build-wasm.mjs",
     "bench:wasm": "node rust/bench-wasm.mjs",
+    "demo": "node demo/serve.mjs",
     "test": "vitest run",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml",
     "typecheck": "tsc --noEmit"

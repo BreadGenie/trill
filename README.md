@@ -37,6 +37,17 @@ Trill runs causal, full-band 48 kHz speech enhancement directly inside an `Audio
 
 Full reports live in [`benchmarks/vbd40-report.md`](benchmarks/vbd40-report.md), [`benchmarks/brutal-report.md`](benchmarks/brutal-report.md), and [`benchmarks/model-manifest.json`](benchmarks/model-manifest.json).
 
+## Live Demo
+
+Try the hosted browser demo at [`https://breadgenie.github.io/trill/`](https://breadgenie.github.io/trill/), or run it locally with zero extra dependencies:
+
+```bash
+pnpm build
+pnpm demo
+```
+
+Then open `http://localhost:4173/demo/` for live microphone processing with synthesized background noise, split-screen 0–24 kHz spectrogram, synced A/B playback, and direct WASM file processing.
+
 ## Quickstart
 
 Install the package:

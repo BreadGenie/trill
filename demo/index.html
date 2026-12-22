@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Trill — 48 kHz Browser Noise Suppression</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="header">
+        <div class="brand-row">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <rect x="2" y="9" width="2.5" height="6" rx="1.25" fill="#f97316" opacity="0.65" />
+                <rect x="6.5" y="5" width="2.5" height="14" rx="1.25" fill="#f97316" opacity="0.85" />
+                <rect x="11" y="2.5" width="2.5" height="19" rx="1.25" fill="#10b981" />
+                <rect x="15.5" y="6.5" width="2.5" height="11" rx="1.25" fill="#34d399" />
+                <rect x="20" y="9.5" width="2.5" height="5" rx="1.25" fill="#10b981" opacity="0.7" />
+              </svg>
+            </span>
+            <div>
+              <div class="title-line">
+                <h1>Trill</h1>
+                <span class="pkg-chip">@frappe/trill</span>
+              </div>
+              <p class="tagline">
+                48 kHz browser noise suppression in zero-dependency Rust WASM SIMD
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="telemetry-strip" aria-label="Engine telemetry">
+          <div class="pill pill-status" id="engineStatusPill" data-state="loading">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="engineStatusText">Loading...</span>
+          </div>
+          <div class="pill pill-backend" id="backendPill">
+            <span class="pill-key">Backend</span>
+            <span class="pill-val" id="backendText">Probing...</span>
+          </div>
+          <div class="pill">
+            <span class="pill-key">Rate</span>
+            <span class="pill-val">48 kHz Fullband</span>
+          </div>
+          <div class="pill">
+            <span class="pill-key">Latency</span>
+            <span class="pill-val">40 ms</span>
+          </div>
+          <div class="pill">
+            <span class="pill-key">Model</span>
+            <span class="pill-val">2.86 MiB gz</span>
+          </div>
+          <div class="pill pill-privacy">
+            <span class="pill-val">100% On-Device</span>
+          </div>
+        </div>
+      </header>
+
+      <div class="error-banner" id="errorBanner" role="alert" hidden>
+        <div class="error-banner-body">
+          <span class="error-tag">Error</span>
+          <span id="errorText"></span>
+        </div>
+        <button type="button" class="icon-btn" id="dismissErrorBtn" aria-label="Dismiss error">
+          Dismiss
+        </button>
+      </div>
+
+      <main class="main">
+        <section class="panel" aria-labelledby="micHeading">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">01 / Live Studio</div>
+              <h2 id="micHeading">Speak &amp; See It Processed</h2>
+            </div>
+            <div class="rec-indicator" id="recIndicator" data-active="false">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span id="recTimer">00:00.0</span>
+            </div>
+          </div>
+
+          <div class="studio-controls">
+            <button type="button" class="btn btn-primary" id="micToggleBtn">
+              <span class="btn-dot" aria-hidden="true"></span>
+              <span id="micToggleLabel">Start Mic &amp; Record</span>
+            </button>
+
+            <label class="monitor-toggle" for="monitorToggle">
+              <input type="checkbox" id="monitorToggle" />
+              <span class="toggle-track" aria-hidden="true">
+                <span class="toggle-thumb"></span>
+              </span>
+              <span class="monitor-label">Live Monitor (use headphones)</span>
+            </label>
+
+            <div
+              class="ab-segmented ab-compact"
+              id="liveMonitorSwitch"
+              role="group"
+              aria-label="Live monitor source"
+              data-mode="clean"
+            >
+              <button type="button" class="ab-opt" data-mode="raw" id="liveModeRawBtn">Raw</button>
+              <button type="button" class="ab-opt active" data-mode="clean" id="liveModeCleanBtn">
+                Trill
+              </button>
+            </div>
+          </div>
+
+          <div class="noise-bar">
+            <div class="noise-bar-top">
+              <span class="control-label">Background Noise Injector</span>
+              <span class="noise-hint">Mixed before Trill processes your signal</span>
+            </div>
+            <div class="noise-bar-controls">
+              <div class="segmented-row" id="noiseTypeGroup" role="group" aria-label="Noise type">
+                <button type="button" class="seg-btn active" data-noise="off">Off</button>
+                <button type="button" class="seg-btn" data-noise="ac">AC / Fan Roar</button>
+                <button type="button" class="seg-btn" data-noise="crowd">Cafe / Crowd Rumble</button>
+                <button type="button" class="seg-btn" data-noise="keyboard">Keyboard / Clicks</button>
+                <button type="button" class="seg-btn" data-noise="hiss">Broadband Hiss</button>
+              </div>
+
+              <div class="snr-control">
+                <span class="snr-end">Quiet</span>
+                <input
+                  type="range"
+                  id="noiseLevelSlider"
+                  min="0"
+                  max="100"
+                  value="42"
+                  aria-label="Background noise mix level"
+                />
+                <span class="snr-end">Brutal</span>
+                <span class="snr-readout" id="noiseLevelReadout">42%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="visuals-grid">
+            <div class="spectrogram-card">
+              <div class="canvas-topbar">
+                <span class="canvas-title">Split-Screen Live Spectrogram (0–24 kHz)</span>
+                <div class="legend">
+                  <span class="legend-item legend-raw">Raw Input</span>
+                  <span class="legend-item legend-clean">Trill Cleaned</span>
+                </div>
+              </div>
+              <div class="spectrogram-wrap">
+                <canvas id="spectrogramCanvas" width="900" height="360"></canvas>
+              </div>
+            </div>
+
+            <aside class="meters-card" aria-label="Live level and suppression meters">
+              <div class="meter-delta-box">
+                <div class="meter-delta-label">Suppression</div>
+                <div class="meter-delta-val" id="suppressionValue">−0.0 dB</div>
+                <div class="delta-bar-track">
+                  <div class="delta-bar-fill" id="suppressionBar"></div>
+                </div>
+              </div>
+
+              <div class="meter-bars">
+                <div class="meter-col">
+                  <div class="meter-track">
+                    <div class="meter-fill meter-fill-raw" id="rawMeterFill"></div>
+                    <div class="meter-peak meter-peak-raw" id="rawMeterPeak"></div>
+                  </div>
+                  <div class="meter-name meter-name-raw">RAW</div>
+                  <div class="meter-db" id="rawDbText">−∞ dB</div>
+                </div>
+
+                <div class="meter-col">
+                  <div class="meter-track">
+                    <div class="meter-fill meter-fill-clean" id="cleanMeterFill"></div>
+                    <div class="meter-peak meter-peak-clean" id="cleanMeterPeak"></div>
+                  </div>
+                  <div class="meter-name meter-name-clean">TRILL</div>
+                  <div class="meter-db" id="cleanDbText">−∞ dB</div>
+                </div>
+              </div>
+            </aside>
+          </div>
+
+          <div class="ab-card" id="micAbCard" hidden></div>
+        </section>
+
+        <section class="panel" aria-labelledby="fileHeading">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">02 / Offline WASM Runner</div>
+              <h2 id="fileHeading">Drop / Upload Any Audio File</h2>
+            </div>
+            <span class="meta-chip">Direct frame-by-frame WASM</span>
+          </div>
+
+          <div
+            class="dropzone"
+            id="dropzone"
+            role="button"
+            tabindex="0"
+            aria-label="Drop an audio file or click to browse"
+          >
+            <input
+              type="file"
+              id="fileInput"
+              accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*"
+              hidden
+            />
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5M4 16.5V18a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1.5"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </div>
+            <div class="dropzone-title">Drop audio here or click to select a file</div>
+            <div class="dropzone-sub">
+              Accepts .wav, .mp3, .m4a, .ogg, .webm · Resampled to 48 kHz mono locally in your
+              browser
+            </div>
+          </div>
+
+          <div class="progress-panel" id="fileProgress" hidden>
+            <div class="progress-row">
+              <span id="fileProgressLabel">Decoding audio...</span>
+              <span class="mono" id="fileProgressPct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="fileProgressFill"></div>
+            </div>
+          </div>
+
+          <div class="speed-banner" id="fileSpeedBanner" hidden>
+            <div class="speed-primary" id="fileSpeedPrimary"></div>
+            <div class="speed-meta" id="fileSpeedMeta"></div>
+          </div>
+
+          <div class="ab-card" id="fileAbCard" hidden></div>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span>@frappe/trill · Zero runtime dependencies · MIT License</span>
+        <span>All audio stays in your browser</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
