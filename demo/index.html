@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="48 kHz browser noise suppression in Rust WASM" />
-    <title>Trill demo</title>
+    <title>Trill</title>
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%23171717'/%3E%3Cpath d='M4.5 7v2M8 4v8M11.5 6v4' stroke='%23fff' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E"
@@ -46,9 +46,7 @@
     <div class="page">
       <header class="header">
         <h1>Trill</h1>
-        <p>48 kHz browser noise suppression in Rust WASM</p>
         <div class="header-actions">
-          <span class="status" id="status" data-state="loading" role="status">Loading</span>
           <button type="button" class="btn ghost icon-only" id="themeToggle" aria-label="Use dark theme">
             <svg class="icon"><use href="#icon-moon" /></svg>
           </button>
@@ -63,14 +61,13 @@
       </header>
 
       <main>
-        <section class="card" id="micCard" aria-label="Record and compare">
+        <section class="card" id="card" aria-label="Record and compare">
           <div class="tracks">
             <div class="track-labels" aria-hidden="true">
               <span data-track="raw">Original</span>
               <span data-track="clean">Trill</span>
             </div>
             <canvas data-role="canvas"></canvas>
-            <p class="tracks-hint" id="micHint">Record a few seconds, then compare</p>
           </div>
 
           <div class="controls" id="captureControls">
@@ -81,23 +78,13 @@
             </button>
 
             <div class="noise">
-              <span class="control-label" id="noiseLabel">Test noise</span>
+              <span class="control-label" id="noiseLabel">Add noise</span>
               <div class="tabs" id="noiseTabs" role="radiogroup" aria-labelledby="noiseLabel">
-                <label><input type="radio" name="noise" value="off" checked /><span>None</span></label>
-                <label><input type="radio" name="noise" value="ac" /><span>AC</span></label>
+                <label><input type="radio" name="noise" value="off" /><span>None</span></label>
+                <label><input type="radio" name="noise" value="ac" checked /><span>AC</span></label>
                 <label><input type="radio" name="noise" value="crowd" /><span>Cafe</span></label>
                 <label><input type="radio" name="noise" value="keyboard" /><span>Keys</span></label>
               </div>
-              <input
-                type="range"
-                id="noiseLevel"
-                min="0"
-                max="100"
-                value="42"
-                aria-label="Noise level"
-                title="Noise level"
-                hidden
-              />
             </div>
 
             <button
@@ -105,10 +92,11 @@
               class="btn ghost push"
               id="monitorBtn"
               aria-pressed="false"
-              title="Hear Trill live. Use headphones to avoid feedback."
+              title="Use headphones"
+              hidden
             >
               <svg class="icon"><use href="#icon-headphones" /></svg>
-              Monitor
+              Listen live
             </button>
           </div>
 
@@ -118,62 +106,31 @@
               <span>Play</span>
             </button>
             <div class="tabs" role="radiogroup" aria-label="Listen to">
-              <label><input type="radio" name="mic-source" value="raw" /><span>Original</span></label>
-              <label><input type="radio" name="mic-source" value="clean" checked /><span>Trill</span></label>
+              <label><input type="radio" name="source" value="raw" /><span>Original</span></label>
+              <label><input type="radio" name="source" value="clean" checked /><span>Trill</span></label>
             </div>
-            <button type="button" class="btn subtle push" id="recordAgainBtn">Record again</button>
-            <button type="button" class="btn ghost" data-role="download">
+            <button type="button" class="btn subtle push" id="recordAgainBtn">
+              <span class="record-dot" aria-hidden="true"></span>
+              Record
+            </button>
+            <button type="button" class="btn ghost icon-only" data-role="download" aria-label="Download">
               <svg class="icon"><use href="#icon-download" /></svg>
-              Download WAV
             </button>
           </div>
 
-          <div class="readout">
-            <span data-role="readout">48 kHz</span>
-            <span class="time" data-role="time"></span>
-          </div>
-          <p class="error" id="micError" role="alert" hidden></p>
-        </section>
-
-        <section class="drop" id="drop" aria-label="Process an audio file">
-          <p id="dropText" aria-live="polite">
-            Or drop an audio file to process locally <span>(.wav, .mp3, .m4a)</span>
-          </p>
-          <button type="button" class="btn subtle" id="chooseBtn">Choose file</button>
-          <input type="file" id="fileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
-        </section>
-        <p class="error" id="fileError" role="alert" hidden></p>
-
-        <section class="card" id="fileCard" aria-label="Processed file" hidden>
-          <div class="tracks">
-            <div class="track-labels" aria-hidden="true">
-              <span data-track="raw">Original</span>
-              <span data-track="clean">Trill</span>
-            </div>
-            <canvas data-role="canvas"></canvas>
-          </div>
-          <div class="controls">
-            <button type="button" class="btn solid play" data-role="play">
-              <svg class="icon"><use href="#icon-play" /></svg>
-              <span>Play</span>
-            </button>
-            <div class="tabs" role="radiogroup" aria-label="Listen to">
-              <label><input type="radio" name="file-source" value="raw" /><span>Original</span></label>
-              <label><input type="radio" name="file-source" value="clean" checked /><span>Trill</span></label>
-            </div>
-            <button type="button" class="btn ghost push" data-role="download">
-              <svg class="icon"><use href="#icon-download" /></svg>
-              Download WAV
-            </button>
-          </div>
           <div class="readout">
             <span data-role="readout"></span>
             <span class="time" data-role="time"></span>
           </div>
+          <p class="error" id="error" role="alert" hidden></p>
+        </section>
+
+        <section class="drop" id="drop" aria-label="Process an audio file">
+          <p id="dropText" aria-live="polite">Drop an audio file</p>
+          <button type="button" class="btn subtle" id="chooseBtn">Choose file</button>
+          <input type="file" id="fileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
         </section>
       </main>
-
-      <footer>100% on-device · 2.86 MiB gzip · 40 ms latency · MIT</footer>
     </div>
 
     <script type="module" src="./app.js"></script>

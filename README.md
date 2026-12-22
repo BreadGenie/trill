@@ -46,7 +46,7 @@ pnpm build
 pnpm demo
 ```
 
-Then open `http://localhost:4173/demo/` for live microphone processing with synthesized background noise, split-screen 0–24 kHz spectrogram, synced A/B playback, and direct WASM file processing.
+Then open `http://localhost:4173/demo/` to record or drop in audio and compare it with Trill.
 
 ## Quickstart
 

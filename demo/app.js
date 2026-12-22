@@ -14,18 +14,17 @@ const BAR_WIDTH = 2
 const BAR_PITCH = 3
 const LIVE_NOISE_WINDOW = 96
 const POWER_FRAME = 2 * HOP_SIZE
+const MIN_VOICE_LEVEL = 0.003
+const MAX_VOICE_LEVEL = 0.15
 
 const useSimd = supportsWasmSimd()
 const activeWasmFile = useSimd ? TRILL_ASSET_FILES.simdWasm : TRILL_ASSET_FILES.scalarWasm
-const engineLabel = useSimd ? 'SIMD' : 'Scalar'
 
 const byId = (id) => document.getElementById(id)
 const dom = {
-  status: byId('status'),
   themeToggle: byId('themeToggle'),
-  micCard: byId('micCard'),
-  micHint: byId('micHint'),
-  micError: byId('micError'),
+  card: byId('card'),
+  error: byId('error'),
   captureControls: byId('captureControls'),
   reviewControls: byId('reviewControls'),
   recordBtn: byId('recordBtn'),
@@ -34,23 +33,15 @@ const dom = {
   recordAgainBtn: byId('recordAgainBtn'),
   monitorBtn: byId('monitorBtn'),
   noiseTabs: byId('noiseTabs'),
-  noiseLevel: byId('noiseLevel'),
   drop: byId('drop'),
   dropText: byId('dropText'),
   chooseBtn: byId('chooseBtn'),
   fileInput: byId('fileInput'),
-  fileError: byId('fileError'),
-  fileCard: byId('fileCard'),
 }
 
-function setStatus(state, text) {
-  dom.status.dataset.state = state
-  dom.status.textContent = text
-}
-
-function setError(element, message) {
-  element.textContent = message
-  element.hidden = !message
+function setError(message) {
+  dom.error.textContent = message
+  dom.error.hidden = !message
 }
 
 function formatTime(seconds) {
@@ -330,18 +321,18 @@ function createNoiseInjector(ctx) {
     keyboard: keyboardGain,
   }
   const modeScale = {
-    ac: 0.72,
-    crowd: 0.88,
-    keyboard: 0.65,
+    ac: 4,
+    crowd: 5,
+    keyboard: 9,
   }
 
   let currentMode = 'off'
-  let currentLevel = 0.42
+  let voiceLevel = MIN_VOICE_LEVEL
 
   const apply = () => {
     const now = ctx.currentTime
-    const activeGain = currentMode === 'off' ? 0 : currentLevel * currentLevel * (modeScale[currentMode] || 0.5)
-    output.gain.setTargetAtTime(activeGain, now, 0.025)
+    const activeGain = (modeScale[currentMode] ?? 0) * voiceLevel
+    output.gain.setTargetAtTime(activeGain, now, 0.15)
     for (const [name, node] of Object.entries(modeGains)) {
       node.gain.setTargetAtTime(name === currentMode ? 1 : 0, now, 0.025)
     }
@@ -353,8 +344,8 @@ function createNoiseInjector(ctx) {
       currentMode = mode
       apply()
     },
-    setLevel(level) {
-      currentLevel = Math.max(0, Math.min(1, level))
+    followVoice(level) {
+      voiceLevel = Math.min(MAX_VOICE_LEVEL, Math.max(MIN_VOICE_LEVEL, level, voiceLevel * 0.998))
       apply()
     },
     dispose() {
@@ -427,29 +418,20 @@ async function processWithWasm(samples48k, wasmBytes, weightsBytes, onProgress) 
     padded.set(samples48k, 0)
     const enhancedFull = new Float32Array(nFrames * hop)
 
-    let computeMs = 0
     const batchSize = 24
     for (let t = 0; t < nFrames; t += batchSize) {
       const end = Math.min(nFrames, t + batchSize)
-      const chunkStart = performance.now()
       for (let f = t; f < end; f += 1) {
         const start = f * hop
         new Float32Array(ex.memory.buffer, inPtr, hop).set(padded.subarray(start, start + hop))
         ex.ns_process_frame(engine, inPtr, outPtr)
         enhancedFull.set(new Float32Array(ex.memory.buffer, outPtr, hop), start)
       }
-      computeMs += performance.now() - chunkStart
       if (onProgress) onProgress(end / nFrames)
       await new Promise((resolve) => setTimeout(resolve, 0))
     }
 
-    const cleaned = enhancedFull.subarray(OFFLINE_DELAY_SAMPLES, OFFLINE_DELAY_SAMPLES + nSamples)
-    return {
-      cleaned: new Float32Array(cleaned),
-      computeMs,
-      nFrames,
-      durationSec: nSamples / sr,
-    }
+    return enhancedFull.slice(OFFLINE_DELAY_SAMPLES, OFFLINE_DELAY_SAMPLES + nSamples)
   } finally {
     ex.dealloc(inPtr, hop * 4)
     ex.dealloc(outPtr, hop * 4)
@@ -558,12 +540,6 @@ function getPlaybackContext() {
   return playbackContext
 }
 
-const players = []
-
-function pauseAllPlayers() {
-  for (const player of players) player.pause()
-}
-
 function createPlayer(card) {
   const role = (name) => card.querySelector(`[data-role="${name}"]`)
   const canvas = role('canvas')
@@ -572,7 +548,7 @@ function createPlayer(card) {
   const playLabel = playBtn.querySelector('span')
   const downloadBtn = role('download')
   const timeText = role('time')
-  const sourceInputs = card.querySelectorAll('input[type="radio"][name$="-source"]')
+  const sourceInputs = card.querySelectorAll('input[type="radio"][name="source"]')
 
   let take = null
   let voices = null
@@ -657,7 +633,6 @@ function createPlayer(card) {
 
   const play = async () => {
     if (!take || playing) return
-    pauseAllPlayers()
     const request = (playRequest += 1)
     const ctx = getPlaybackContext()
     if (ctx.state !== 'running') await ctx.resume()
@@ -690,7 +665,6 @@ function createPlayer(card) {
         gain.gain.linearRampToValueAtTime(name === source ? 1 : 0, now + CROSSFADE_SECONDS)
       }
     }
-    downloadBtn.title = `Download the ${source === 'raw' ? 'original' : 'Trill'} version`
     setActiveTrack(card, source)
     render()
   }
@@ -784,44 +758,40 @@ function createPlayer(card) {
       setActiveTrack(card, 'both')
     },
   }
-  players.push(player)
   return player
 }
 
-const micPlayer = createPlayer(dom.micCard)
-const filePlayer = createPlayer(dom.fileCard)
-const micCanvas = dom.micCard.querySelector('canvas')
-const micReadout = dom.micCard.querySelector('[data-role="readout"]')
-const fileReadout = dom.fileCard.querySelector('[data-role="readout"]')
+const player = createPlayer(dom.card)
+const canvas = dom.card.querySelector('canvas')
+const readout = dom.card.querySelector('[data-role="readout"]')
 
-const noise = { mode: 'off', level: Number(dom.noiseLevel.value) / 100 }
-let engineReadout = '48 kHz'
+let noiseMode = document.querySelector('#noiseTabs input:checked').value
 let monitoring = false
 let session = null
 let live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
 
-function renderMic() {
-  if (micPlayer.loaded) {
-    micPlayer.render()
+function renderCard() {
+  if (player.loaded) {
+    player.render()
     return
   }
-  const count = barCount(micCanvas)
-  drawTracks(micCanvas, { raw: live.raw.slice(-count), clean: live.clean.slice(-count), count })
+  const count = barCount(canvas)
+  drawTracks(canvas, { raw: live.raw.slice(-count), clean: live.clean.slice(-count), count })
 }
 
-function micReadoutText(reductionDb) {
-  if (reductionDb < 1) return engineReadout
-  return `${engineReadout} · −${Math.round(reductionDb)} dB background noise`
+function readoutText(reductionDb) {
+  return reductionDb < 1 ? '' : `−${Math.round(reductionDb)} dB noise`
 }
 
-function setMicView(view) {
+function setView(view) {
   const recording = view === 'recording'
   dom.captureControls.hidden = view === 'review'
   dom.reviewControls.hidden = view !== 'review'
-  dom.micHint.hidden = view !== 'idle'
   dom.recordBtn.disabled = view === 'busy'
   dom.recordLabel.textContent = recording ? 'Stop' : 'Record'
   dom.recordTimer.hidden = !recording
+  dom.monitorBtn.hidden = !recording
+  dom.chooseBtn.disabled = recording || view === 'busy'
   if (recording) dom.recordTimer.textContent = formatTime(0)
 }
 
@@ -834,11 +804,11 @@ function updateMonitor() {
 
 function describeMicError(error) {
   if (error.name === 'NotAllowedError') {
-    return 'Microphone access is blocked. Allow it in your browser’s site settings, then try again.'
+    return 'Microphone access is blocked.'
   }
-  if (error.name === 'NotFoundError') return 'No microphone found. Connect one, then try again.'
+  if (error.name === 'NotFoundError') return 'No microphone found.'
   if (error.name === 'NotReadableError') {
-    return 'The microphone is in use by another app. Close it, then try again.'
+    return 'The microphone is in use by another app.'
   }
   return `Couldn’t start recording. ${error.message || ''}`.trim()
 }
@@ -852,7 +822,7 @@ async function openMicrophone() {
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
-        autoGainControl: false,
+        autoGainControl: true,
         channelCount: 1,
       },
     })
@@ -883,12 +853,12 @@ function onRecordedChunk(raw, clean) {
   live.clean.push(peakOf(clean, 0, clean.length))
   live.rawPowers.push(powerOf(raw, 0, raw.length))
   live.cleanPowers.push(powerOf(clean, 0, clean.length))
-  renderMic()
+  renderCard()
 
   const elapsed = formatTime((session.rawChunks.length * raw.length) / SAMPLE_RATE)
   if (dom.recordTimer.textContent === elapsed) return
   dom.recordTimer.textContent = elapsed
-  micReadout.textContent = micReadoutText(
+  readout.textContent = readoutText(
     noiseReductionDb(
       live.rawPowers.slice(-LIVE_NOISE_WINDOW - 1, -1),
       live.cleanPowers.slice(-LIVE_NOISE_WINDOW),
@@ -897,10 +867,11 @@ function onRecordedChunk(raw, clean) {
 }
 
 async function startRecording() {
-  setError(dom.micError, '')
-  pauseAllPlayers()
+  setError('')
+  player.pause()
   dom.recordAgainBtn.disabled = true
-  if (!micPlayer.loaded) setMicView('busy')
+  dom.chooseBtn.disabled = true
+  if (!player.loaded) setView('busy')
 
   const next = { rawChunks: [], cleanChunks: [] }
   try {
@@ -926,15 +897,18 @@ async function startRecording() {
       outputChannelCount: [1],
     })
     next.injector = createNoiseInjector(context)
-    next.injector.setMode(noise.mode)
-    next.injector.setLevel(noise.level)
+    next.injector.setMode(noiseMode)
     next.monitorGain = context.createGain()
     next.monitorGain.gain.value = 0
 
     const rawBus = context.createGain()
     rawBus.channelCount = 1
     rawBus.channelCountMode = 'explicit'
-    context.createMediaStreamSource(next.stream).connect(rawBus)
+    const microphone = context.createMediaStreamSource(next.stream)
+    microphone.connect(rawBus)
+    const voiceMeter = context.createAnalyser()
+    const voiceSamples = new Float32Array(voiceMeter.fftSize)
+    microphone.connect(voiceMeter)
     next.injector.output.connect(rawBus)
     rawBus.connect(worklet.node)
     rawBus.connect(next.recorder, 0, 0)
@@ -948,25 +922,29 @@ async function startRecording() {
       const { raw, clean } = event.data
       next.rawChunks.push(raw)
       next.cleanChunks.push(clean)
-      if (session === next) onRecordedChunk(raw, clean)
+      if (session !== next) return
+      voiceMeter.getFloatTimeDomainData(voiceSamples)
+      next.injector.followVoice(Math.sqrt(powerOf(voiceSamples, 0, voiceSamples.length)))
+      onRecordedChunk(raw, clean)
     }
     for (const track of next.stream.getTracks()) track.onended = () => void stopRecording()
 
     const refocus = document.activeElement === document.body || document.activeElement === dom.recordAgainBtn
     session = next
+    monitoring = false
     live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
-    micPlayer.unload()
-    micReadout.textContent = engineReadout
-    setMicView('recording')
+    player.unload()
+    readout.textContent = ''
+    setView('recording')
     if (refocus) dom.recordBtn.focus({ preventScroll: true })
     updateMonitor()
-    renderMic()
+    renderCard()
     next.recorder.port.postMessage({ type: 'start' })
   } catch (error) {
     session = null
     closeSession(next)
-    setMicView(micPlayer.loaded ? 'review' : 'idle')
-    setError(dom.micError, describeMicError(error))
+    setView(player.loaded ? 'review' : 'idle')
+    setError(describeMicError(error))
   } finally {
     dom.recordAgainBtn.disabled = false
   }
@@ -976,7 +954,7 @@ async function stopRecording() {
   if (!session) return
   const finished = session
   session = null
-  setMicView('busy')
+  setView('busy')
 
   await new Promise((resolve) => {
     const fallback = setTimeout(resolve, 250)
@@ -996,9 +974,9 @@ async function stopRecording() {
   const usable = Math.min(raw.length, clean.length) - WORKLET_DELAY_SAMPLES
   if (usable < SAMPLE_RATE / 10) {
     live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
-    setMicView('idle')
-    renderMic()
-    setError(dom.micError, 'That was too short to compare. Record for at least a second.')
+    setView('idle')
+    renderCard()
+    setError('Too short. Record at least a second.')
     return
   }
 
@@ -1006,64 +984,46 @@ async function stopRecording() {
     raw: raw.subarray(0, usable),
     clean: clean.subarray(WORKLET_DELAY_SAMPLES, WORKLET_DELAY_SAMPLES + usable),
   }
-  setMicView('review')
-  micPlayer.load({ ...take, name: 'recording' })
-  micReadout.textContent = micReadoutText(
+  showTake({ ...take, name: 'recording' })
+}
+
+function showTake(take) {
+  setView('review')
+  player.load(take)
+  readout.textContent = readoutText(
     noiseReductionDb(framePowers(take.raw), framePowers(take.clean)),
   )
   dom.reviewControls.querySelector('[data-role="play"]').focus({ preventScroll: true })
 }
 
-const dropPrompt = dom.dropText.innerHTML
-let processingFile = false
+const dropPrompt = dom.dropText.textContent
 
 async function processFile(file) {
-  if (!file || processingFile) return
-  processingFile = true
-  dom.chooseBtn.disabled = true
-  setError(dom.fileError, '')
-  filePlayer.pause()
-  dom.dropText.textContent = `Reading ${file.name}`
+  if (!file || session || dom.chooseBtn.disabled) return
+  setError('')
+  player.pause()
+  dom.dropText.textContent = 'Processing'
+  dom.recordAgainBtn.disabled = true
+  if (player.loaded) dom.chooseBtn.disabled = true
+  else setView('busy')
 
   try {
     const [raw, assets] = await Promise.all([
       decodeTo48kMono(file).catch(() => {
-        throw new Error(`Couldn’t read ${file.name}. Try a WAV, MP3 or M4A file.`)
+        throw new Error(`Couldn’t read ${file.name}.`)
       }),
       loadAssetsOnce(),
     ])
-    const result = await processWithWasm(raw, assets.wasmBytes, assets.weightsBytes, (fraction) => {
-      dom.dropText.textContent = `Processing ${file.name} · ${Math.round(fraction * 100)}%`
+    const clean = await processWithWasm(raw, assets.wasmBytes, assets.weightsBytes, (fraction) => {
+      dom.dropText.textContent = `Processing ${Math.round(fraction * 100)}%`
     })
-    const seconds = result.computeMs / 1000
-    const speed = result.durationSec / Math.max(seconds, 0.001)
-    dom.fileCard.hidden = false
-    filePlayer.load({ raw, clean: result.cleaned, name: file.name.replace(/\.[^.]+$/, '') || 'audio' })
-    fileReadout.textContent = `${result.durationSec.toFixed(1)} s processed in ${seconds.toFixed(2)} s · ${speed.toFixed(1)}× real-time · ${(result.computeMs / result.nFrames).toFixed(2)} ms/frame`
-    dom.dropText.textContent = file.name
+    showTake({ raw, clean, name: file.name.replace(/\.[^.]+$/, '') || 'audio' })
   } catch (error) {
-    dom.dropText.innerHTML = dropPrompt
-    dom.fileCard.hidden = true
-    setError(dom.fileError, error.message || 'Couldn’t process that file.')
+    setView(player.loaded ? 'review' : 'idle')
+    setError(error.message || 'Couldn’t process that file.')
   } finally {
-    processingFile = false
-    dom.chooseBtn.disabled = false
-  }
-}
-
-async function prepareEngine() {
-  try {
-    const { wasmBytes, weightsBytes } = await loadAssetsOnce()
-    const probe = new Float32Array(SAMPLE_RATE / 2)
-    for (let i = 0; i < probe.length; i += 1) probe[i] = (Math.random() - 0.5) * 0.02
-    await processWithWasm(probe, wasmBytes, weightsBytes)
-    const { computeMs, nFrames } = await processWithWasm(probe, wasmBytes, weightsBytes)
-    engineReadout = `48 kHz · ${(computeMs / nFrames).toFixed(1)} ms/frame`
-    if (!session && !micPlayer.loaded) micReadout.textContent = engineReadout
-    setStatus('ready', `Ready · ${engineLabel}`)
-  } catch {
-    setStatus('error', 'Couldn’t load')
-    setError(dom.micError, 'Couldn’t load the Trill engine. Check your connection, then reload the page.')
+    dom.dropText.textContent = dropPrompt
+    dom.recordAgainBtn.disabled = false
   }
 }
 
@@ -1072,8 +1032,7 @@ function applyTheme(theme) {
   const dark = theme === 'dark'
   dom.themeToggle.setAttribute('aria-label', dark ? 'Use light theme' : 'Use dark theme')
   dom.themeToggle.querySelector('use').setAttribute('href', dark ? '#icon-sun' : '#icon-moon')
-  renderMic()
-  filePlayer.render()
+  renderCard()
 }
 
 function readSavedTheme() {
@@ -1100,14 +1059,8 @@ dom.monitorBtn.addEventListener('click', () => {
 })
 
 dom.noiseTabs.addEventListener('change', (event) => {
-  noise.mode = event.target.value
-  dom.noiseLevel.hidden = noise.mode === 'off'
-  if (session) session.injector.setMode(noise.mode)
-})
-dom.noiseLevel.addEventListener('input', () => {
-  noise.level = Number(dom.noiseLevel.value) / 100
-  dom.noiseLevel.style.setProperty('--fill', `${dom.noiseLevel.value}%`)
-  if (session) session.injector.setLevel(noise.level)
+  noiseMode = event.target.value
+  if (session) session.injector.setMode(noiseMode)
 })
 
 dom.chooseBtn.addEventListener('click', () => dom.fileInput.click())
@@ -1128,9 +1081,8 @@ window.addEventListener('drop', (event) => {
   void processFile(event.dataTransfer.files[0])
 })
 
-new ResizeObserver(renderMic).observe(micCanvas)
-new ResizeObserver(() => filePlayer.render()).observe(dom.fileCard.querySelector('canvas'))
+new ResizeObserver(renderCard).observe(canvas)
 
-setActiveTrack(dom.micCard, 'both')
+setActiveTrack(dom.card, 'both')
 applyTheme(readSavedTheme())
-void prepareEngine()
+loadAssetsOnce().catch(() => setError('Couldn’t load Trill. Reload the page.'))
