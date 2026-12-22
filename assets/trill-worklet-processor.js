@@ -1,6 +1,51 @@
 const PROCESSOR_NAME = 'trill-noise-suppression'
 const DEFAULT_FRAME_SIZE = 480
 const RING_CAPACITY = 2048
+const ENGINE_DELAY_FRAMES = 3
+const LEVEL_TARGET = 10 ** (-20 / 20)
+const LEVEL_FLOOR = 10 ** (-60 / 20)
+const LEVEL_RELEASE_DB_PER_SECOND = 3
+
+class InputLeveler {
+  constructor(frameSize, frameRate) {
+    this.frameSize = frameSize
+    this.release = 10 ** (-LEVEL_RELEASE_DB_PER_SECOND / 20 / frameRate)
+    this.gains = new Float64Array(ENGINE_DELAY_FRAMES + 2)
+    this.reset()
+  }
+
+  reset() {
+    this.level = LEVEL_FLOOR
+    this.started = false
+    this.gains.fill(1)
+  }
+
+  boost(frame) {
+    const { frameSize, gains } = this
+    let energy = 0
+    for (let i = 0; i < frameSize; i += 1) energy += frame[i] * frame[i]
+    const rms = Math.sqrt(energy / frameSize)
+    if (rms > LEVEL_FLOOR) this.level = Math.max(rms, this.level * this.release)
+    const gain = Math.max(1, LEVEL_TARGET / this.level)
+
+    gains.copyWithin(0, 1)
+    gains[gains.length - 1] = gain
+    if (!this.started) {
+      gains.fill(gain)
+      this.started = true
+    }
+    const from = gains[gains.length - 2]
+    const step = (gain - from) / frameSize
+    for (let i = 0; i < frameSize; i += 1) frame[i] *= from + step * (i + 1)
+  }
+
+  restore(frame) {
+    const { frameSize, gains } = this
+    const from = gains[0]
+    const step = (gains[1] - from) / frameSize
+    for (let i = 0; i < frameSize; i += 1) frame[i] /= from + step * (i + 1)
+  }
+}
 
 function toUint8Array(value) {
   if (value instanceof Uint8Array) return value
@@ -29,6 +74,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.cachedBuffer = null
     this.inWasmView = null
     this.outWasmView = null
+    this.leveler = null
 
     this.inRing = new Float32Array(RING_CAPACITY)
     this.outRing = new Float32Array(RING_CAPACITY)
@@ -103,6 +149,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
       this.outPtr = outPtr
       this.frameSize = frameSize
       this.wasmSampleRate = wasmSampleRate
+      this.leveler = new InputLeveler(frameSize, wasmSampleRate / frameSize)
       this.syncViews()
       this.resetRings()
       this.ready = true
@@ -148,6 +195,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.resetRings()
     if (this.ready && !this.disposed && this.engine) {
       this.exports.ns_reset(this.engine)
+      this.leveler.reset()
     }
   }
 
@@ -236,10 +284,12 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
       this.inCount -= frameSize
       this.inRead = inRead
 
+      this.leveler.boost(inWasm)
       this.exports.ns_process_frame(this.engine, this.inPtr, this.outPtr)
 
       this.syncViews()
       const outWasm = this.outWasmView
+      this.leveler.restore(outWasm)
       for (let i = 0; i < frameSize; i += 1) {
         outRing[outWrite] = outWasm[i]
         outWrite += 1

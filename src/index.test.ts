@@ -241,6 +241,28 @@ function maxAbsErr(a: Float32Array, b: Float32Array): number {
   return maxErr
 }
 
+function synthesizeVoice(seconds: number, peak: number): Float32Array {
+  const voice = new Float32Array(48000 * seconds)
+  let phase = 0
+  for (let i = 0; i < voice.length; i += 1) {
+    const time = i / 48000
+    phase += (2 * Math.PI * (130 + 25 * Math.sin(2 * Math.PI * 0.7 * time))) / 48000
+    const syllable = Math.max(0, Math.sin(2 * Math.PI * 2.5 * time)) ** 0.5
+    let sample = 0
+    for (let harmonic = 1; harmonic <= 25; harmonic += 1) {
+      sample += Math.sin(phase * harmonic) / harmonic
+    }
+    voice[i] = sample * syllable * peak * 0.5
+  }
+  return voice
+}
+
+function levelDb(samples: Float32Array): number {
+  let energy = 0
+  for (const sample of samples) energy += sample * sample
+  return 10 * Math.log10(energy / samples.length + 1e-15)
+}
+
 beforeEach(() => {
   FakeAudioWorkletNode.instances = []
   vi.stubGlobal('AudioWorkletNode', FakeAudioWorkletNode)
@@ -514,6 +536,22 @@ describe('AudioWorkletProcessor E2E', () => {
       expect(processor.process([[new Float32Array(128)]], [[new Float32Array(128)]])).toBe(false)
     })
   }
+
+  it.each([0.3, 0.01, 0.003])('keeps a voice peaking at %f audible at its own level', async (peak) => {
+    const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+    const processor = new ProcessorCtor({
+      processorOptions: {
+        wasmBytes: readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm)).slice().buffer,
+        weightsBytes: weightsBytes.slice().buffer,
+      },
+    })
+    await waitForProcessorEvent(messages)
+
+    const voice = synthesizeVoice(4, peak)
+    const cleaned = runThroughBlocks(processor, voice)
+
+    expect(Math.abs(levelDb(cleaned) - levelDb(voice))).toBeLessThan(6)
+  })
 
   it('reports sample-rate mismatch error when AudioContext is 44100 Hz', async () => {
     const wasmBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm))

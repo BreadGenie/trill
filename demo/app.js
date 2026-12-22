@@ -1,10 +1,8 @@
-import { createTrillWorklet, supportsWasmSimd, TRILL_ASSET_FILES } from '../dist/index.js'
+import { createTrillWorklet } from '../dist/index.js'
 
 const SAMPLE_RATE = 48000
 const HOP_SIZE = 480
-const MODEL_LATENCY_FRAMES = 3
 const WORKLET_DELAY_SAMPLES = 4 * HOP_SIZE
-const OFFLINE_DELAY_SAMPLES = MODEL_LATENCY_FRAMES * HOP_SIZE
 const CROSSFADE_SECONDS = 0.012
 const RECORDER_PROCESSOR_NAME = 'trill-demo-recorder'
 const ASSETS_BASE_URL = new URL('../assets/', import.meta.url).href.replace(/\/+$/, '')
@@ -16,9 +14,6 @@ const LIVE_NOISE_WINDOW = 96
 const POWER_FRAME = 2 * HOP_SIZE
 const MIN_VOICE_LEVEL = 0.003
 const MAX_VOICE_LEVEL = 0.15
-
-const useSimd = supportsWasmSimd()
-const activeWasmFile = useSimd ? TRILL_ASSET_FILES.simdWasm : TRILL_ASSET_FILES.scalarWasm
 
 const byId = (id) => document.getElementById(id)
 const dom = {
@@ -360,83 +355,19 @@ function createNoiseInjector(ctx) {
   }
 }
 
-let assetBytesPromise = null
-function loadAssetsOnce() {
-  if (assetBytesPromise) return assetBytesPromise
-  const wasmUrl = `${ASSETS_BASE_URL}/${activeWasmFile}`
-  const weightsUrl = `${ASSETS_BASE_URL}/${TRILL_ASSET_FILES.weights}`
-  assetBytesPromise = Promise.all([
-    fetch(wasmUrl).then(async (res) => {
-      if (!res.ok) throw new Error(`Failed to fetch ${activeWasmFile} (${res.status})`)
-      return new Uint8Array(await res.arrayBuffer())
-    }),
-    fetch(weightsUrl).then(async (res) => {
-      if (!res.ok) throw new Error(`Failed to fetch ${TRILL_ASSET_FILES.weights} (${res.status})`)
-      return new Uint8Array(await res.arrayBuffer())
-    }),
-  ])
-    .then(async ([wasmBytes, weightsBytes]) => {
-      await WebAssembly.compile(wasmBytes)
-      return { wasmBytes, weightsBytes }
-    })
-    .catch((err) => {
-      assetBytesPromise = null
-      throw err
-    })
-  return assetBytesPromise
-}
-
-async function processWithWasm(samples48k, wasmBytes, weightsBytes, onProgress) {
-  const { instance } = await WebAssembly.instantiate(wasmBytes.slice(0), {})
-  const ex = instance.exports
-  const hop = ex.ns_frame_size()
-  const sr = ex.ns_sample_rate()
-  if (sr !== SAMPLE_RATE) {
-    throw new Error(`Unexpected WASM sample rate ${sr} Hz (expected ${SAMPLE_RATE} Hz)`)
-  }
-
-  const wPtr = ex.alloc(weightsBytes.length)
-  if (!wPtr) throw new Error('Failed to allocate WASM weight buffer')
-  new Uint8Array(ex.memory.buffer, wPtr, weightsBytes.length).set(weightsBytes)
-  const engine = ex.ns_create(wPtr, weightsBytes.length)
-  ex.dealloc(wPtr, weightsBytes.length)
-  if (!engine) throw new Error('ns_create rejected model weights')
-
-  const inPtr = ex.alloc(hop * 4)
-  const outPtr = ex.alloc(hop * 4)
-  if (!inPtr || !outPtr) {
-    if (inPtr) ex.dealloc(inPtr, hop * 4)
-    if (outPtr) ex.dealloc(outPtr, hop * 4)
-    ex.ns_destroy(engine)
-    throw new Error('Failed to allocate WASM IO buffers')
-  }
-
-  try {
-    const nSamples = samples48k.length
-    const nFrames = Math.max(1, Math.ceil(nSamples / hop)) + MODEL_LATENCY_FRAMES
-    const padded = new Float32Array(nFrames * hop)
-    padded.set(samples48k, 0)
-    const enhancedFull = new Float32Array(nFrames * hop)
-
-    const batchSize = 24
-    for (let t = 0; t < nFrames; t += batchSize) {
-      const end = Math.min(nFrames, t + batchSize)
-      for (let f = t; f < end; f += 1) {
-        const start = f * hop
-        new Float32Array(ex.memory.buffer, inPtr, hop).set(padded.subarray(start, start + hop))
-        ex.ns_process_frame(engine, inPtr, outPtr)
-        enhancedFull.set(new Float32Array(ex.memory.buffer, outPtr, hop), start)
-      }
-      if (onProgress) onProgress(end / nFrames)
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    }
-
-    return enhancedFull.slice(OFFLINE_DELAY_SAMPLES, OFFLINE_DELAY_SAMPLES + nSamples)
-  } finally {
-    ex.dealloc(inPtr, hop * 4)
-    ex.dealloc(outPtr, hop * 4)
-    ex.ns_destroy(engine)
-  }
+async function processSamples(samples) {
+  const context = new OfflineAudioContext(1, samples.length + WORKLET_DELAY_SAMPLES, SAMPLE_RATE)
+  const worklet = await createTrillWorklet(context, { baseUrl: ASSETS_BASE_URL })
+  await worklet.ready
+  const buffer = context.createBuffer(1, samples.length, SAMPLE_RATE)
+  buffer.copyToChannel(samples, 0)
+  const source = context.createBufferSource()
+  source.buffer = buffer
+  source.connect(worklet.node).connect(context.destination)
+  source.start()
+  const rendered = await context.startRendering()
+  worklet.dispose()
+  return rendered.getChannelData(0).slice(WORKLET_DELAY_SAMPLES)
 }
 
 async function decodeTo48kMono(file) {
@@ -1008,15 +939,10 @@ async function processFile(file) {
   else setView('busy')
 
   try {
-    const [raw, assets] = await Promise.all([
-      decodeTo48kMono(file).catch(() => {
-        throw new Error(`Couldn’t read ${file.name}.`)
-      }),
-      loadAssetsOnce(),
-    ])
-    const clean = await processWithWasm(raw, assets.wasmBytes, assets.weightsBytes, (fraction) => {
-      dom.dropText.textContent = `Processing ${Math.round(fraction * 100)}%`
+    const raw = await decodeTo48kMono(file).catch(() => {
+      throw new Error(`Couldn’t read ${file.name}.`)
     })
+    const clean = await processSamples(raw)
     showTake({ raw, clean, name: file.name.replace(/\.[^.]+$/, '') || 'audio' })
   } catch (error) {
     setView(player.loaded ? 'review' : 'idle')
@@ -1085,4 +1011,3 @@ new ResizeObserver(renderCard).observe(canvas)
 
 setActiveTrack(dom.card, 'both')
 applyTheme(readSavedTheme())
-loadAssetsOnce().catch(() => setError('Couldn’t load Trill. Reload the page.'))
