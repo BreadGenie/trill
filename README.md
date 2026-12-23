@@ -1,130 +1,136 @@
-# Trill (`@frappe/trill`)
+<div align="center" markdown="1">
 
-**Trill: real-time 48 kHz browser noise suppression in zero-dependency Rust WASM SIMD**
+<img src=".github/assets/trill-logo.svg" alt="Trill logo" width="80" />
+<h1>Trill</h1>
 
-Trill runs causal, full-band 48 kHz speech enhancement directly inside an `AudioWorklet` with zero runtime dependencies, zero external ML runtimes, and deterministic bit-exact `reset()`.
+**Real-time noise suppression for the browser**
 
-## Headline Metrics
+<a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat" /></a>
 
-| Metric | Value |
-| --- | --- |
-| Total download (gzip) | **2.86 MiB** (`2.83 MiB` weights + `26.9 KB` SIMD WASM) |
-| WASM binary | `76.4 KB` raw / `26.9 KB` gzip (SIMD), `71.7 KB` raw / `22.2 KB` gzip (Scalar) |
-| Frame time (V8 SIMD) | `0.71 ms` median / `0.79 ms` mean per `10 ms` frame (`480` samples @ `48 kHz`) |
-| Real-time factor (V8 SIMD) | **0.079** (`~12.6x` faster than real time; Scalar `RTF 0.330`) |
-| Linear memory | `13.2 MB` |
-| Numerical parity vs PyTorch | `3.87e-7` max abs error (SIMD), `3.58e-7` (Scalar), `reset()` error `0` |
+<a href="https://breadgenie.github.io/trill/">
+    <picture>
+        <source media="(prefers-color-scheme: dark)" srcset=".github/assets/trill-hero-dark.png">
+        <img width="1000" alt="Trill demo comparing a noisy recording with the cleaned one" src=".github/assets/trill-hero-light.png">
+    </picture>
+</a>
 
-### VBD-40 (40 clips, 95.95 s @ 48 kHz)
+[Live Demo](https://breadgenie.github.io/trill/) - [Benchmarks](benchmarks)
 
-| Model | DNSMOS SIG | DNSMOS BAK | DNSMOS OVRL | WB-PESQ | STOI | SI-SDR 48k (dB) | SI-SDR 16k (dB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| noisy | 3.297 | 3.131 | 2.669 | 1.971 | 0.921 | 8.31 | 8.35 |
-| RNNoise | 3.243 | 3.830 | 2.894 | 2.213 | 0.899 | 12.38 | 12.31 |
-| DTLN | 3.231 | 3.783 | 2.866 | 2.391 | 0.926 | 16.66 | 17.05 |
-| DeepFilterNet3 | 3.412 | 4.049 | 3.146 | 3.119 | 0.946 | 19.32 | 19.36 |
-| **Trill v5 (WASM)** | **3.420** | **4.061** | **3.158** | **3.197** | **0.946** | **19.44** | **19.48** |
+</div>
 
-### Brutal 5 (66.75 s @ 48 kHz)
+## Trill
 
-| Model | DNSMOS SIG | DNSMOS BAK | DNSMOS OVRL |
-| --- | ---: | ---: | ---: |
-| noisy | 2.806 | 1.755 | 1.813 |
-| RNNoise | 3.106 | 3.910 | 2.803 |
-| DTLN | 3.185 | 3.355 | 2.621 |
-| DeepFilterNet3 | 3.305 | 3.844 | 2.957 |
-| **Trill v5 (WASM)** | **3.286** | **3.847** | **2.937** |
+Trill removes background noise from a microphone while you speak. It runs entirely in the browser, with no server involved.
 
-Full reports live in [`benchmarks/vbd40-report.md`](benchmarks/vbd40-report.md), [`benchmarks/brutal-report.md`](benchmarks/brutal-report.md), and [`benchmarks/model-manifest.json`](benchmarks/model-manifest.json).
+### Key Features
 
-## Live Demo
+- **Full-band audio**: Works at 48 kHz, so voices keep their natural detail.
+- **Light**: A 2.9 MB download (gzipped) with no runtime dependencies.
+- **Fast**: Takes about 0.8 ms to process each 10 ms of audio, and adds 40 ms of delay.
+- **Handles quiet voices**: Soft speech is levelled before processing, so it isn't mistaken for noise.
+- **Simple API**: Pass in a `MediaStream` and get a clean one back.
 
-Try the hosted browser demo at [`https://breadgenie.github.io/trill/`](https://breadgenie.github.io/trill/), or run it locally with zero extra dependencies:
+## Getting Started
 
-```bash
+### Installation
+
+Trill is not on npm yet. Build the package from source:
+
+```sh
+git clone https://github.com/BreadGenie/trill
+cd trill
+pnpm install
 pnpm build
-pnpm demo
+pnpm pack
 ```
 
-Then open `http://localhost:4173/demo/` to try the samples, record or drop in audio and compare it with Trill.
+Then, in your app, install it and copy its assets to a public folder:
 
-## Quickstart
-
-Install the package:
-
-```bash
-npm install @frappe/trill
-```
-
-Copy the runtime assets from `node_modules/@frappe/trill/assets/` to a static public directory served by your app (default `/trill/`):
-
-```bash
+```sh
+npm install ../trill/frappe-trill-0.1.0.tgz
+mkdir -p public/trill
 cp node_modules/@frappe/trill/assets/* public/trill/
 ```
 
-The assets directory contains:
-- `trill-worklet-processor.js` — `AudioWorkletProcessor` with ring buffering between 128-sample Web Audio blocks and 480-sample model frames
-- `trill_simd.wasm` — `wasm32` SIMD128 engine
-- `trill_scalar.wasm` — scalar fallback automatically selected when `supportsWasmSimd()` returns `false`
-- `trill_v5.sflt` — quantized `SFLT` v5 model weights
-
-### One-line `MediaStream` API
+### Usage
 
 ```ts
 import { trill } from '@frappe/trill'
 
-const micStream = await navigator.mediaDevices.getUserMedia({ audio: true })
-const handle = await trill(micStream, { baseUrl: '/trill' })
+const microphone = await navigator.mediaDevices.getUserMedia({
+  audio: { noiseSuppression: false },
+})
+const clean = await trill(microphone, { baseUrl: '/trill' })
 
-// Use handle.stream in WebRTC / MediaRecorder / AudioContext
-// ...
+// Use clean.stream in a call or a recording
 
-handle.dispose()
+clean.dispose()
 ```
 
-Pass an existing 48 kHz `AudioContext` via `{ context }` to share a single audio graph; `dispose()` leaves caller-provided contexts open.
+To share an `AudioContext`, pass it as `context`. It must run at 48 kHz, and Trill won't close it.
 
-### Low-level `AudioWorklet` API
+<details>
+<summary>Using the AudioWorklet node directly</summary>
 
 ```ts
 import { createTrillWorklet } from '@frappe/trill'
 
 const context = new AudioContext({ sampleRate: 48000 })
-const worklet = await createTrillWorklet(context, {
-  baseUrl: '/trill',
-  bypassUntilReady: true,
-})
+const worklet = await createTrillWorklet(context, { baseUrl: '/trill' })
 
 source.connect(worklet.node)
 worklet.node.connect(destination)
 await worklet.ready
 
-worklet.reset()
+worklet.reset() // Clear the state between recordings
 worklet.dispose()
 ```
 
-## Architecture
+Audio passes through unprocessed until the model is ready. Set `bypassUntilReady: false` to output silence instead.
 
-- **Backbone**: Fine-tuned DeepFilterNet3 (dual-licensed MIT / Apache-2.0) running causally at 48 kHz (`N_FFT = 960`, `HOP_LEN = 480`, `32` ERB bands, `96` DF bins, DF order `5`).
-- **Residual Head**: `LearnedCorrectionNet` (`80,576` parameters) consuming the 512-dim backbone embedding and per-band log-energy features to apply bounded ERB attenuation/recovery and cosine-tapered complex residual refinement.
-- **Quantization (`SFLT` v5)**: Mixed `keep_df_mixed_int8_fp16` packing (`7` INT8 tensors for large ERB/FC layers, `39` FP16 tensors keeping DF decoder precision intact, `29` FP32 bias/norm tensors) totaling `3.09 MiB` raw / `2.83 MiB` gzip.
-- **Engine**: `#![no_std]` Rust crate (`trill-wasm`) with a custom free-list allocator, split-radix/prime-factor 960-point real FFT, custom transcendental math, and handwritten `v128` SIMD kernels with scalar fallback.
+</details>
 
-## Building From Source
+## Benchmarks
 
-```bash
-rustup target add wasm32-unknown-unknown
+Results on 40 clips from the VoiceBank+DEMAND test set. Higher is better.
+
+| Model | Overall (DNSMOS) | Noise removal (DNSMOS) | Speech quality (PESQ) | SI-SDR |
+| --- | ---: | ---: | ---: | ---: |
+| Unprocessed | 2.67 | 3.13 | 1.97 | 8.3 dB |
+| RNNoise | 2.89 | 3.83 | 2.21 | 12.4 dB |
+| DTLN | 2.87 | 3.78 | 2.39 | 16.7 dB |
+| DeepFilterNet3 | 3.15 | 4.05 | 3.12 | 19.3 dB |
+| **Trill** | **3.16** | **4.06** | **3.20** | **19.4 dB** |
+
+On five much noisier clips, Trill performs about the same as DeepFilterNet3 (2.94 and 2.96 overall). These scores measure the model without input levelling. See the [full reports](benchmarks).
+
+## Development Setup
+
+You need Node.js 22 and pnpm. To run the demo:
+
+```sh
 pnpm install
-pnpm build:wasm
-pnpm test:rust
-pnpm bench:wasm
-pnpm typecheck
 pnpm build
+pnpm demo
+```
+
+Open `http://localhost:4173/demo/` in your browser.
+
+To run the tests:
+
+```sh
+pnpm typecheck
 pnpm test
 ```
 
-## License & Attribution
+To change the engine, install Rust and rebuild the WebAssembly files:
 
-Code and SDK are licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 BreadGenie`).
+```sh
+rustup target add wasm32-unknown-unknown
+pnpm build:wasm
+pnpm test:rust
+```
 
-The shipped `assets/trill_v5.sflt` weights derive from the DeepFilterNet3 pretrained backbone by Hendrik Schröter et al. (dual-licensed MIT / Apache-2.0). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license texts.
+## License
+
+[MIT](LICENSE). The model weights are derived from DeepFilterNet3, see [third-party notices](THIRD_PARTY_NOTICES.md).
