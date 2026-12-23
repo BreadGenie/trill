@@ -25,6 +25,7 @@
       <symbol id="icon-pause" viewBox="0 0 24 24">
         <path d="M6.5 4h3a.8.8 0 0 1 .8.8v14.4a.8.8 0 0 1-.8.8h-3a.8.8 0 0 1-.8-.8V4.8a.8.8 0 0 1 .8-.8Zm8 0h3a.8.8 0 0 1 .8.8v14.4a.8.8 0 0 1-.8.8h-3a.8.8 0 0 1-.8-.8V4.8a.8.8 0 0 1 .8-.8Z" fill="currentColor" stroke="none" />
       </symbol>
+      <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></symbol>
       <symbol id="icon-download" viewBox="0 0 24 24">
         <path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" />
       </symbol>
@@ -58,7 +59,7 @@
       </header>
 
       <main>
-        <section class="card" id="card" aria-label="Record and compare">
+        <section id="player" aria-label="Record and compare">
           <div class="tracks">
             <div class="track-labels" aria-hidden="true">
               <span data-track="raw">Original</span>
@@ -67,40 +68,53 @@
             <canvas data-role="canvas"></canvas>
           </div>
 
-          <div class="controls" id="captureControls">
-            <button type="button" class="btn solid" id="recordBtn">
-              <span class="record-dot" aria-hidden="true"></span>
-              <span id="recordLabel">Record</span>
-              <span class="timer" id="recordTimer" hidden>00:00</span>
-            </button>
+          <div class="controls">
+            <div class="control-group" id="captureControls">
+              <button type="button" class="btn solid" id="recordBtn">
+                <span class="record-dot" aria-hidden="true"></span>
+                <span id="recordLabel">Record</span>
+                <span class="timer" id="recordTimer" hidden>00:00</span>
+              </button>
 
-            <div class="noise">
-              <span class="control-label" id="noiseLabel">Add noise</span>
-              <div class="tabs" id="noiseTabs" role="radiogroup" aria-labelledby="noiseLabel">
-                <label><input type="radio" name="noise" value="off" /><span>None</span></label>
-                <label><input type="radio" name="noise" value="ac" checked /><span>AC</span></label>
-                <label><input type="radio" name="noise" value="crowd" /><span>Cafe</span></label>
-                <label><input type="radio" name="noise" value="keyboard" /><span>Keys</span></label>
+              <div class="noise">
+                <span class="control-label" id="noiseLabel">Add noise</span>
+                <div class="tabs" id="noiseTabs" role="radiogroup" aria-labelledby="noiseLabel">
+                  <label><input type="radio" name="noise" value="off" /><span>None</span></label>
+                  <label><input type="radio" name="noise" value="ac" checked /><span>AC</span></label>
+                  <label><input type="radio" name="noise" value="crowd" /><span>Cafe</span></label>
+                  <label><input type="radio" name="noise" value="keyboard" /><span>Keys</span></label>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="controls" id="reviewControls" hidden>
-            <button type="button" class="btn solid play" data-role="play">
-              <svg class="icon"><use href="#icon-play" /></svg>
-              <span>Play</span>
-            </button>
-            <div class="tabs" role="radiogroup" aria-label="Listen to">
-              <label><input type="radio" name="source" value="raw" /><span>Original</span></label>
-              <label><input type="radio" name="source" value="clean" checked /><span>Trill</span></label>
+            <div class="control-group" id="reviewControls" hidden>
+              <button type="button" class="btn solid play" data-role="play">
+                <svg class="icon"><use href="#icon-play" /></svg>
+                <span>Play</span>
+              </button>
+              <div class="tabs" role="radiogroup" aria-label="Listen to">
+                <label><input type="radio" name="source" value="raw" /><span>Original</span></label>
+                <label><input type="radio" name="source" value="clean" checked /><span>Trill</span></label>
+              </div>
+              <button type="button" class="btn subtle" id="recordAgainBtn">
+                <span class="record-dot" aria-hidden="true"></span>
+                Record
+              </button>
+              <button type="button" class="btn ghost icon-only" data-role="download" aria-label="Download">
+                <svg class="icon"><use href="#icon-download" /></svg>
+              </button>
             </div>
-            <button type="button" class="btn subtle push" id="recordAgainBtn">
-              <span class="record-dot" aria-hidden="true"></span>
-              Record
+
+            <button type="button" class="btn subtle samples-trigger" id="samplesBtn" popovertarget="samplesMenu" aria-haspopup="menu">
+              <span id="samplesLabel">Samples</span>
+              <svg class="icon"><use href="#icon-chevron" /></svg>
             </button>
-            <button type="button" class="btn ghost icon-only" data-role="download" aria-label="Download">
-              <svg class="icon"><use href="#icon-download" /></svg>
-            </button>
+            <div class="menu" id="samplesMenu" popover role="menu" aria-label="Samples">
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="cafe">Cafe</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="keyboard">Keyboard</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="vacuum">Vacuum</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="dog">Dog</button>
+            </div>
           </div>
 
           <div class="readout">
@@ -110,19 +124,15 @@
           <p class="error" id="error" role="alert" hidden></p>
         </section>
 
-        <div class="samples" id="samples" role="group" aria-labelledby="samplesLabel">
-          <span class="control-label" id="samplesLabel">Samples</span>
-          <button type="button" class="btn subtle" data-sample="cafe" aria-pressed="false">Cafe</button>
-          <button type="button" class="btn subtle" data-sample="keyboard" aria-pressed="false">Keyboard</button>
-          <button type="button" class="btn subtle" data-sample="vacuum" aria-pressed="false">Vacuum</button>
-          <button type="button" class="btn subtle" data-sample="dog" aria-pressed="false">Dog</button>
-        </div>
-
-        <section class="drop" id="drop" aria-label="Process an audio file">
-          <p id="dropText" aria-live="polite">Drop an audio file</p>
-          <button type="button" class="btn subtle" id="chooseBtn">Choose file</button>
-          <input type="file" id="fileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
-        </section>
+        <button type="button" class="drop" id="drop">
+          <svg class="drop-icon" viewBox="0 0 48 48" aria-hidden="true">
+            <path d="M28 5H13a4 4 0 0 0-4 4v30a4 4 0 0 0 4 4h22a4 4 0 0 0 4-4V16L28 5Z" />
+            <path d="M28 5v7a4 4 0 0 0 4 4h7" />
+            <path class="drop-wave" d="M16 28v3M20 25v9M24 22v15M28 26v7M32 28v3" />
+          </svg>
+          <span id="dropText" aria-live="polite">Drop an audio file or click to choose</span>
+        </button>
+        <input type="file" id="fileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
       </main>
     </div>
 

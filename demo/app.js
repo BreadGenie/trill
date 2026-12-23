@@ -18,7 +18,7 @@ const MAX_VOICE_LEVEL = 0.15
 const byId = (id) => document.getElementById(id)
 const dom = {
   themeToggle: byId('themeToggle'),
-  card: byId('card'),
+  player: byId('player'),
   error: byId('error'),
   captureControls: byId('captureControls'),
   reviewControls: byId('reviewControls'),
@@ -27,10 +27,11 @@ const dom = {
   recordTimer: byId('recordTimer'),
   recordAgainBtn: byId('recordAgainBtn'),
   noiseTabs: byId('noiseTabs'),
-  samples: byId('samples'),
+  samplesBtn: byId('samplesBtn'),
+  samplesLabel: byId('samplesLabel'),
+  samplesMenu: byId('samplesMenu'),
   drop: byId('drop'),
   dropText: byId('dropText'),
-  chooseBtn: byId('chooseBtn'),
   fileInput: byId('fileInput'),
 }
 
@@ -449,7 +450,7 @@ function drawTracks(canvas, { raw, clean, count, emphasis, playhead }) {
 }
 
 function barCount(canvas) {
-  return Math.max(1, Math.floor((canvas.clientWidth - 12) / BAR_PITCH))
+  return Math.max(1, Math.floor(canvas.clientWidth / BAR_PITCH))
 }
 
 function setActiveTrack(card, track) {
@@ -688,9 +689,9 @@ function createPlayer(card) {
   return player
 }
 
-const player = createPlayer(dom.card)
-const canvas = dom.card.querySelector('canvas')
-const readout = dom.card.querySelector('[data-role="readout"]')
+const player = createPlayer(dom.player)
+const canvas = dom.player.querySelector('canvas')
+const readout = dom.player.querySelector('[data-role="readout"]')
 
 let noiseMode = document.querySelector('#noiseTabs input:checked').value
 let session = null
@@ -709,11 +710,20 @@ function readoutText(reductionDb) {
   return reductionDb < 1 ? '' : `−${Math.round(reductionDb)} dB noise`
 }
 
-const sampleButtons = dom.samples.querySelectorAll('[data-sample]')
+const sampleButtons = dom.samplesMenu.querySelectorAll('[data-sample]')
 
 function setLoadingDisabled(disabled) {
-  dom.chooseBtn.disabled = disabled
-  for (const button of sampleButtons) button.disabled = disabled
+  dom.drop.disabled = disabled
+  dom.samplesBtn.disabled = disabled
+}
+
+function markSample(sample) {
+  dom.samplesLabel.textContent = 'Samples'
+  for (const button of sampleButtons) {
+    const selected = button.dataset.sample === sample
+    button.setAttribute('aria-checked', String(selected))
+    if (selected) dom.samplesLabel.textContent = button.textContent
+  }
 }
 
 function setView(view) {
@@ -854,7 +864,7 @@ async function startRecording() {
     session = next
     live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
     player.unload()
-    for (const button of sampleButtons) button.setAttribute('aria-pressed', 'false')
+    markSample(null)
     readout.textContent = ''
     setView('recording')
     if (refocus) dom.recordBtn.focus({ preventScroll: true })
@@ -910,9 +920,7 @@ async function stopRecording() {
 function showTake(take) {
   setView('review')
   player.load(take)
-  for (const button of sampleButtons) {
-    button.setAttribute('aria-pressed', String(button.dataset.sample === take.sample))
-  }
+  markSample(take.sample)
   readout.textContent = readoutText(
     noiseReductionDb(framePowers(take.raw), framePowers(take.clean)),
   )
@@ -922,7 +930,7 @@ function showTake(take) {
 const dropPrompt = dom.dropText.textContent
 
 async function loadAudio({ read, label, name, sample }) {
-  if (session || dom.chooseBtn.disabled) return
+  if (session || dom.drop.disabled) return
   setError('')
   player.pause()
   dom.dropText.textContent = 'Processing'
@@ -1003,10 +1011,38 @@ dom.noiseTabs.addEventListener('change', (event) => {
 })
 
 for (const button of sampleButtons) {
-  button.addEventListener('click', () => processSample(button))
+  button.addEventListener('click', () => {
+    dom.samplesMenu.hidePopover()
+    processSample(button)
+  })
 }
+dom.samplesMenu.addEventListener('beforetoggle', (event) => {
+  if (event.newState !== 'open') return
+  const trigger = dom.samplesBtn.getBoundingClientRect()
+  dom.samplesMenu.style.top = `${trigger.bottom + window.scrollY + 4}px`
+  dom.samplesMenu.style.right = `${document.documentElement.clientWidth - trigger.right}px`
+})
+dom.samplesMenu.addEventListener('toggle', (event) => {
+  if (event.newState !== 'open') return
+  const selected = dom.samplesMenu.querySelector('[aria-checked="true"]')
+  ;(selected || sampleButtons[0]).focus()
+})
+dom.samplesMenu.addEventListener('keydown', (event) => {
+  const current = [...sampleButtons].indexOf(document.activeElement)
+  const last = sampleButtons.length - 1
+  const targets = {
+    ArrowDown: current === last ? 0 : current + 1,
+    ArrowUp: current <= 0 ? last : current - 1,
+    Home: 0,
+    End: last,
+  }
+  if (event.key === 'Tab') dom.samplesMenu.hidePopover()
+  if (!(event.key in targets)) return
+  event.preventDefault()
+  sampleButtons[targets[event.key]].focus()
+})
 
-dom.chooseBtn.addEventListener('click', () => dom.fileInput.click())
+dom.drop.addEventListener('click', () => dom.fileInput.click())
 dom.fileInput.addEventListener('change', () => {
   processFile(dom.fileInput.files[0])
   dom.fileInput.value = ''
@@ -1026,5 +1062,5 @@ window.addEventListener('drop', (event) => {
 
 new ResizeObserver(renderCard).observe(canvas)
 
-setActiveTrack(dom.card, 'both')
+setActiveTrack(dom.player, 'both')
 applyTheme(readSavedTheme())
