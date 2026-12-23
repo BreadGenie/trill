@@ -46,7 +46,7 @@ pnpm build
 pnpm demo
 ```
 
-Then open `http://localhost:4173/demo/` to record or drop in audio and compare it with Trill.
+Then open `http://localhost:4173/demo/` to try the samples, record or drop in audio and compare it with Trill.
 
 ## Quickstart
 

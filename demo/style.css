@@ -380,6 +380,18 @@ input {
   line-height: 1.5;
 }
 
+.samples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 16px 14px;
+}
+
+.samples .btn[aria-pressed='true'] {
+  background: var(--surface-gray-4);
+}
+
 .drop {
   display: flex;
   align-items: center;
@@ -437,9 +449,27 @@ input {
     padding: 0 8px;
   }
 
+  .samples {
+    margin-left: 0;
+  }
+
+  .samples .control-label {
+    width: 100%;
+  }
+
   .readout {
     flex-wrap: wrap;
     gap: 4px 16px;
+  }
+}
+
+@media (max-width: 400px) {
+  #reviewControls {
+    gap: 2px;
+  }
+
+  #reviewControls .record-dot {
+    display: none;
   }
 }
 

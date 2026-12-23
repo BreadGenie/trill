@@ -27,6 +27,7 @@ const dom = {
   recordTimer: byId('recordTimer'),
   recordAgainBtn: byId('recordAgainBtn'),
   noiseTabs: byId('noiseTabs'),
+  samples: byId('samples'),
   drop: byId('drop'),
   dropText: byId('dropText'),
   chooseBtn: byId('chooseBtn'),
@@ -135,13 +136,10 @@ function noiseReductionDb(rawPowers, cleanPowers) {
   if (frames.length < 10) return 0
   frames.sort((a, b) => a[0] - b[0])
   const quiet = frames.slice(0, Math.ceil(frames.length * 0.2))
-  let raw = 0
-  let clean = 0
-  for (const [rawPower, cleanPower] of quiet) {
-    raw += rawPower
-    clean += cleanPower
-  }
-  return Math.max(0, Math.min(60, 10 * Math.log10(raw / Math.max(clean, 1e-12))))
+  const reductions = quiet
+    .map(([raw, clean]) => 10 * Math.log10(raw / Math.max(clean, 1e-12)))
+    .sort((a, b) => a - b)
+  return Math.max(0, Math.min(60, reductions[Math.floor(reductions.length / 2)]))
 }
 
 function createNoiseBuffer(ctx, durationSeconds, shape) {
@@ -369,8 +367,7 @@ async function processSamples(samples) {
   return rendered.getChannelData(0).slice(WORKLET_DELAY_SAMPLES)
 }
 
-async function decodeTo48kMono(file) {
-  const arrayBuffer = await file.arrayBuffer()
+async function decodeTo48kMono(arrayBuffer) {
   const AudioCtx = window.AudioContext || window.webkitAudioContext
   const decodeCtx = new AudioCtx()
   try {
@@ -712,6 +709,13 @@ function readoutText(reductionDb) {
   return reductionDb < 1 ? '' : `−${Math.round(reductionDb)} dB noise`
 }
 
+const sampleButtons = dom.samples.querySelectorAll('[data-sample]')
+
+function setLoadingDisabled(disabled) {
+  dom.chooseBtn.disabled = disabled
+  for (const button of sampleButtons) button.disabled = disabled
+}
+
 function setView(view) {
   const recording = view === 'recording'
   dom.captureControls.hidden = view === 'review'
@@ -719,7 +723,7 @@ function setView(view) {
   dom.recordBtn.disabled = view === 'busy'
   dom.recordLabel.textContent = recording ? 'Stop' : 'Record'
   dom.recordTimer.hidden = !recording
-  dom.chooseBtn.disabled = recording || view === 'busy'
+  setLoadingDisabled(recording || view === 'busy')
   if (recording) dom.recordTimer.textContent = formatTime(0)
 }
 
@@ -791,7 +795,7 @@ async function startRecording() {
   setError('')
   player.pause()
   dom.recordAgainBtn.disabled = true
-  dom.chooseBtn.disabled = true
+  setLoadingDisabled(true)
   if (!player.loaded) setView('busy')
 
   const next = { rawChunks: [], cleanChunks: [] }
@@ -850,6 +854,7 @@ async function startRecording() {
     session = next
     live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
     player.unload()
+    for (const button of sampleButtons) button.setAttribute('aria-pressed', 'false')
     readout.textContent = ''
     setView('recording')
     if (refocus) dom.recordBtn.focus({ preventScroll: true })
@@ -905,6 +910,9 @@ async function stopRecording() {
 function showTake(take) {
   setView('review')
   player.load(take)
+  for (const button of sampleButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.sample === take.sample))
+  }
   readout.textContent = readoutText(
     noiseReductionDb(framePowers(take.raw), framePowers(take.clean)),
   )
@@ -913,21 +921,23 @@ function showTake(take) {
 
 const dropPrompt = dom.dropText.textContent
 
-async function processFile(file) {
-  if (!file || session || dom.chooseBtn.disabled) return
+async function loadAudio({ read, label, name, sample }) {
+  if (session || dom.chooseBtn.disabled) return
   setError('')
   player.pause()
   dom.dropText.textContent = 'Processing'
   dom.recordAgainBtn.disabled = true
-  if (player.loaded) dom.chooseBtn.disabled = true
+  if (player.loaded) setLoadingDisabled(true)
   else setView('busy')
 
   try {
-    const raw = await decodeTo48kMono(file).catch(() => {
-      throw new Error(`Couldn’t read ${file.name}.`)
-    })
+    const raw = await read()
+      .then(decodeTo48kMono)
+      .catch(() => {
+        throw new Error(`Couldn’t read ${label}.`)
+      })
     const clean = await processSamples(raw)
-    showTake({ raw, clean, name: file.name.replace(/\.[^.]+$/, '') || 'audio' })
+    showTake({ raw, clean, name, sample })
   } catch (error) {
     setView(player.loaded ? 'review' : 'idle')
     setError(error.message || 'Couldn’t process that file.')
@@ -935,6 +945,29 @@ async function processFile(file) {
     dom.dropText.textContent = dropPrompt
     dom.recordAgainBtn.disabled = false
   }
+}
+
+function processFile(file) {
+  if (!file) return
+  void loadAudio({
+    read: () => file.arrayBuffer(),
+    label: file.name,
+    name: file.name.replace(/\.[^.]+$/, '') || 'audio',
+  })
+}
+
+function processSample(button) {
+  const sample = button.dataset.sample
+  void loadAudio({
+    read: async () => {
+      const response = await fetch(new URL(`./samples/${sample}.mp3`, import.meta.url))
+      if (!response.ok) throw new Error(`Sample request failed with ${response.status}`)
+      return response.arrayBuffer()
+    },
+    label: `the ${button.textContent} sample`,
+    name: sample,
+    sample,
+  })
 }
 
 function applyTheme(theme) {
@@ -969,9 +1002,13 @@ dom.noiseTabs.addEventListener('change', (event) => {
   if (session) session.injector.setMode(noiseMode)
 })
 
+for (const button of sampleButtons) {
+  button.addEventListener('click', () => processSample(button))
+}
+
 dom.chooseBtn.addEventListener('click', () => dom.fileInput.click())
 dom.fileInput.addEventListener('change', () => {
-  void processFile(dom.fileInput.files[0])
+  processFile(dom.fileInput.files[0])
   dom.fileInput.value = ''
 })
 window.addEventListener('dragover', (event) => {
@@ -984,7 +1021,7 @@ window.addEventListener('dragleave', (event) => {
 window.addEventListener('drop', (event) => {
   event.preventDefault()
   dom.drop.classList.remove('dragging')
-  void processFile(event.dataTransfer.files[0])
+  processFile(event.dataTransfer.files[0])
 })
 
 new ResizeObserver(renderCard).observe(canvas)
