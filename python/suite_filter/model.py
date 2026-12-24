@@ -6,6 +6,13 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .bwe_declip import (
+    BweSynthHead,
+    DeclipPreNet,
+    PRNG_DEFAULT_SEED,
+    continuous_harmonic_exciter,
+    continuous_prng_noise,
+)
 from .df3_core import DF3Core, load_df3_from_zip
 from .df3_dsp import (
     FREQ_BINS,
@@ -275,6 +282,7 @@ class SuiteFilterV5(nn.Module):
         max_eq_db: float | None = None,
         enable_speaker_film: bool = False,
         spk_dim: int = 128,
+        enable_bwe_declip: bool = False,
     ):
         super().__init__()
         self.df3 = df3 if df3 is not None else DF3Core()
@@ -285,6 +293,9 @@ class SuiteFilterV5(nn.Module):
         self.signed_eq_enabled = resolved_eq_db > 0.0
         self.speaker_film_enabled = bool(enable_speaker_film)
         self.spk_film: SpeakerFilmNet | None = SpeakerFilmNet(spk_dim=spk_dim) if self.speaker_film_enabled else None
+        self.bwe_declip_enabled = bool(enable_bwe_declip)
+        self.declip_net: DeclipPreNet | None = DeclipPreNet() if self.bwe_declip_enabled else None
+        self.bwe_head: BweSynthHead | None = BweSynthHead() if self.bwe_declip_enabled else None
         self.correction = LearnedCorrectionNet(
             emb_dim=512,
             nb_erb=self.df3.nb_erb,
@@ -296,6 +307,7 @@ class SuiteFilterV5(nn.Module):
         )
         self.backbone_frozen = False
         self.decoders_only = False
+        self.m3_heads_only = False
         self._qat_controller = QATController(self)
         if freeze_backbone:
             self.freeze_backbone()
@@ -312,6 +324,7 @@ class SuiteFilterV5(nn.Module):
         max_eq_db: float | None = None,
         enable_speaker_film: bool = False,
         spk_dim: int = 128,
+        enable_bwe_declip: bool = False,
     ) -> "SuiteFilterV5":
         df3 = load_df3_from_zip(zip_path, strict=True, device=device)
         model = cls(
@@ -323,6 +336,7 @@ class SuiteFilterV5(nn.Module):
             max_eq_db=max_eq_db,
             enable_speaker_film=enable_speaker_film,
             spk_dim=spk_dim,
+            enable_bwe_declip=enable_bwe_declip,
         )
         if device is not None:
             model = model.to(device)
@@ -330,7 +344,18 @@ class SuiteFilterV5(nn.Module):
 
     def train(self, mode: bool = True) -> "SuiteFilterV5":
         super().train(mode)
-        if self.backbone_frozen:
+        if self.m3_heads_only:
+            self.df3.eval()
+            self.correction.eval()
+            if self.spk_film is not None:
+                self.spk_film.eval()
+            if mode and self.bwe_declip_enabled:
+                # cuDNN requires GRU modules in train() mode to backprop gradients into DeclipPreNet.
+                self.df3.enc.emb_gru.gru.train()
+                self.df3.erb_dec.emb_gru.gru.train()
+                self.df3.df_dec.df_gru.gru.train()
+                self.correction.corr_gru.train()
+        elif self.backbone_frozen:
             self.df3.eval()
             if mode and self.speaker_film_enabled:
                 # cuDNN requires RNN modules to be in training mode to backprop through them into enc_pre FiLM.
@@ -343,18 +368,39 @@ class SuiteFilterV5(nn.Module):
                 self.df3.enc.emb_gru.gru.train()
         return self
 
+    def freeze_m2_for_m3(self) -> None:
+        """Freeze DF3, SpkFilm, and M1/M2 correction; train only DeclipPreNet + BweSynthHead."""
+        self.backbone_frozen = True
+        self.decoders_only = False
+        self.m3_heads_only = True
+        self.requires_grad_(False)
+        self.df3.eval()
+        self.correction.eval()
+        if self.spk_film is not None:
+            self.spk_film.eval()
+        if self.declip_net is not None:
+            self.declip_net.requires_grad_(True)
+        if self.bwe_head is not None:
+            self.bwe_head.requires_grad_(True)
+
     def freeze_backbone(self) -> None:
         self.backbone_frozen = True
         self.decoders_only = False
+        self.m3_heads_only = False
         self.df3.requires_grad_(False)
         self.df3.eval()
         self.correction.requires_grad_(True)
         if self.spk_film is not None:
             self.spk_film.requires_grad_(True)
+        if self.declip_net is not None:
+            self.declip_net.requires_grad_(True)
+        if self.bwe_head is not None:
+            self.bwe_head.requires_grad_(True)
 
     def unfreeze_decoders(self) -> None:
         self.backbone_frozen = False
         self.decoders_only = True
+        self.m3_heads_only = False
         self.df3.requires_grad_(False)
         self.df3.enc.eval()
         self.df3.erb_dec.requires_grad_(True)
@@ -364,15 +410,24 @@ class SuiteFilterV5(nn.Module):
         self.correction.requires_grad_(True)
         if self.spk_film is not None:
             self.spk_film.requires_grad_(True)
+        if self.declip_net is not None:
+            self.declip_net.requires_grad_(True)
+        if self.bwe_head is not None:
+            self.bwe_head.requires_grad_(True)
 
     def unfreeze_all(self) -> None:
         self.backbone_frozen = False
         self.decoders_only = False
+        self.m3_heads_only = False
         self.df3.requires_grad_(True)
         self.df3.train(self.training)
         self.correction.requires_grad_(True)
         if self.spk_film is not None:
             self.spk_film.requires_grad_(True)
+        if self.declip_net is not None:
+            self.declip_net.requires_grad_(True)
+        if self.bwe_head is not None:
+            self.bwe_head.requires_grad_(True)
 
     def set_qat(self, enabled: bool) -> None:
         self._qat_controller.set_enabled(enabled)
@@ -404,13 +459,19 @@ class SuiteFilterV5(nn.Module):
         return_aux: bool = False,
         spk_emb: Tensor | None = None,
         spk_mask: Tensor | None = None,
+        bwe_noise_seed: int = PRNG_DEFAULT_SEED,
     ) -> Tensor | Tuple[Tensor, Dict[str, Tensor]]:
         squeeze = wav.ndim == 1
         x = wav.unsqueeze(0) if squeeze else wav
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x_f = x.float()
+            declip_wav = x_f
+            declip_gate: Tensor | None = None
+            if self.declip_net is not None:
+                declip_wav, declip_gate, _ = self.declip_net(x_f)
+
             spec_x, orig_len = df3_stft_streaming_compat(
-                x_f,
+                declip_wav,
                 window=self.df3.window,
                 fft_size=self.df3.fft_size,
                 hop_size=self.df3.hop_size,
@@ -421,7 +482,7 @@ class SuiteFilterV5(nn.Module):
                 emb_in = spk_emb.unsqueeze(0) if spk_emb.ndim == 1 else spk_emb
                 film = self.spk_film(emb_in, spk_mask=spk_mask)
 
-            if self.backbone_frozen and film is None:
+            if self.backbone_frozen and film is None and not declip_wav.requires_grad:
                 with torch.no_grad():
                     spec_y, emb, erb_mask, lsnr = self.df3.forward_spec(spec_x, streaming_gru_init=True)
             else:
@@ -436,9 +497,39 @@ class SuiteFilterV5(nn.Module):
                 self.df3.erb_inv_fb,
                 film_corr=film_corr,
             )
+
+            bwe_aux: Dict[str, Tensor] | None = None
+            s_final = s_hat
+            if self.bwe_head is not None:
+                h_cont = continuous_harmonic_exciter(declip_wav.detach())
+                spec_harm, _ = df3_stft_streaming_compat(
+                    h_cont,
+                    window=self.df3.window,
+                    fft_size=self.df3.fft_size,
+                    hop_size=self.df3.hop_size,
+                    extra_frames=1,
+                )
+                noise_np = continuous_prng_noise(declip_wav.shape[-1], seed=bwe_noise_seed)
+                noise_t = torch.from_numpy(noise_np).to(device=declip_wav.device).unsqueeze(0).expand(declip_wav.shape[0], -1)
+                spec_noise, _ = df3_stft_streaming_compat(
+                    noise_t,
+                    window=self.df3.window,
+                    fft_size=self.df3.fft_size,
+                    hop_size=self.df3.hop_size,
+                    extra_frames=1,
+                )
+                s_final, bwe_aux = self.bwe_head(
+                    s_hat,
+                    spec_x,
+                    spec_harm,
+                    spec_noise,
+                    self.df3.erb_fb,
+                    self.df3.erb_inv_fb,
+                )
+
             trim = self.df3.fft_size - self.df3.hop_size
             est_wav = df3_istft(
-                s_hat,
+                s_final,
                 window=self.df3.window,
                 fft_size=self.df3.fft_size,
                 hop_size=self.df3.hop_size,
@@ -456,12 +547,22 @@ class SuiteFilterV5(nn.Module):
                 length=orig_len,
                 trim_front=trim,
             )
-            aux = {
+            aux: Dict[str, Tensor] = {
                 "df3_wav": df3_wav.squeeze(0) if squeeze else df3_wav,
                 "spec_x": spec_x.squeeze(0) if squeeze else spec_x,
                 "spec_y": spec_y.squeeze(0) if squeeze else spec_y,
                 "spec_hat": s_hat.squeeze(0) if squeeze else s_hat,
+                "spec_final": s_final.squeeze(0) if squeeze else s_final,
                 "erb_mask": erb_mask.squeeze(0) if squeeze else erb_mask,
                 "lsnr": lsnr.squeeze(0) if squeeze else lsnr,
             }
+            if declip_gate is not None:
+                aux["declip_wav"] = declip_wav.squeeze(0) if squeeze else declip_wav
+                aux["declip_gate"] = declip_gate.squeeze(0) if squeeze else declip_gate
+            if bwe_aux is not None:
+                aux["bw_logits"] = bwe_aux["bw_logits"].squeeze(0) if squeeze else bwe_aux["bw_logits"]
+                aux["bw_probs"] = bwe_aux["bw_probs"].squeeze(0) if squeeze else bwe_aux["bw_probs"]
+                aux["bwe_active_frames"] = (
+                    bwe_aux["active_frames"].squeeze(0) if squeeze else bwe_aux["active_frames"]
+                )
             return (est_wav.squeeze(0) if squeeze else est_wav), aux

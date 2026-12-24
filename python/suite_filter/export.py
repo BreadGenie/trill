@@ -31,7 +31,8 @@ SFLT_VERSION_V6 = 6
 FLAG_ERB_BOOST = 1 << 0
 FLAG_SIGNED_EQ = 1 << 1
 FLAG_SPEAKER_FILM = 1 << 2
-KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM
+FLAG_BWE_DECLIP = 1 << 3
+KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP
 HEADER_SIZE = 64
 ALIGN_BYTES = 16
 
@@ -165,6 +166,36 @@ def _tensor_specs_for_flags(flags: int) -> List[Tuple[str, Tuple[int, ...], int]
                 ("spk.film.b2", (3712,), DTYPE_FP32),
             ]
         )
+    if (flags & FLAG_BWE_DECLIP) != 0:
+        specs.extend(
+            [
+                ("declip.in.w", (16, 4, 5), DTYPE_FP16),
+                ("declip.in.b", (16,), DTYPE_FP32),
+            ]
+        )
+        for bi in range(5):
+            specs.extend(
+                [
+                    (f"declip.b{bi}.dw.w", (16, 1, 5), DTYPE_FP16),
+                    (f"declip.b{bi}.dw.b", (16,), DTYPE_FP32),
+                    (f"declip.b{bi}.pw.w", (16, 16, 1), DTYPE_FP16),
+                    (f"declip.b{bi}.pw.b", (16,), DTYPE_FP32),
+                ]
+            )
+        specs.extend(
+            [
+                ("declip.out.w", (2, 16, 1), DTYPE_FP16),
+                ("declip.out.b", (2,), DTYPE_FP32),
+                ("bwe.in.w", (64, 128), DTYPE_FP16),
+                ("bwe.in.b", (64,), DTYPE_FP32),
+                ("bwe.gru.w_ih_l0", (192, 64), DTYPE_FP16),
+                ("bwe.gru.w_hh_l0", (192, 64), DTYPE_FP16),
+                ("bwe.gru.b_ih_l0", (192,), DTYPE_FP32),
+                ("bwe.gru.b_hh_l0", (192,), DTYPE_FP32),
+                ("bwe.out.w", (99, 64), DTYPE_FP16),
+                ("bwe.out.b", (99,), DTYPE_FP32),
+            ]
+        )
     return specs
 
 
@@ -195,12 +226,14 @@ def load_v5_checkpoint(df3_zip: Path, ckpt_path: Path) -> SuiteFilterV5:
         in_dim = int(sd["correction.corr_in.weight"].shape[1])
         max_eq_db = 12.0 if in_dim == (512 + 4 * NB_ERB) else 0.0
     speaker_film = "spk_film.fc1.weight" in sd
+    bwe_declip = "declip_net.in_conv.weight" in sd and "bwe_head.in_proj.weight" in sd
     model = SuiteFilterV5.from_df3_zip(
         df3_zip,
         freeze_backbone=False,
         enable_erb_boost=erb_boost,
         max_eq_db=max_eq_db,
         enable_speaker_film=speaker_film,
+        enable_bwe_declip=bwe_declip,
     )
     model.load_state_dict(sd, strict=True)
     model.eval()
@@ -222,6 +255,8 @@ def export_sflt_v5(
         flags |= FLAG_ERB_BOOST
     if model.speaker_film_enabled:
         flags |= FLAG_SPEAKER_FILM
+    if model.bwe_declip_enabled:
+        flags |= FLAG_BWE_DECLIP
     version = SFLT_VERSION_V6 if flags != 0 else SFLT_VERSION
     specs = _tensor_specs_for_flags(flags)
 
@@ -236,6 +271,8 @@ def export_sflt_v5(
 
     for name, expected_shape, dtype_code in specs:
         t = params[name].detach().float().cpu().numpy()
+        if not np.isfinite(t).all():
+            raise ValueError(f"Tensor {name} contains non-finite values; refusing to export")
         if tuple(t.shape) != expected_shape:
             raise ValueError(f"Tensor {name} shape mismatch: {tuple(t.shape)} vs {expected_shape}")
         rows, cols = _tensor_rows_cols(expected_shape)

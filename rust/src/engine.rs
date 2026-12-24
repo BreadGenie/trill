@@ -2,13 +2,17 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::bwe_declip::BweDeclipState;
 use crate::fft::{RealFft960, FREQ_BINS, N_FFT};
 use crate::math::{ln_f32, pow_f32, sigmoid_f32, sin_cos_f64, sin_f64, sqrt_f32, tanh_f32, PI_F64};
 use crate::simd::{
     conv3x3_fpad1, df_convp_dw, dw_conv1x3, dw_convt1x3_s2, grouped_linear, gru_step, matvec_bias,
     pw_conv_relu, sigmoid_inplace, silu_inplace, tanh_inplace,
 };
-use crate::weights::{Weights, FILM_TOTAL_DIM, FLAG_ERB_BOOST, FLAG_SIGNED_EQ, FLAG_SPEAKER_FILM, SPK_EMB_DIM};
+use crate::weights::{
+    Weights, FILM_TOTAL_DIM, FLAG_BWE_DECLIP, FLAG_ERB_BOOST, FLAG_SIGNED_EQ, FLAG_SPEAKER_FILM,
+    SPK_EMB_DIM,
+};
 
 pub const SAMPLE_RATE: usize = 48000;
 pub const HOP_LEN: usize = 480;
@@ -133,6 +137,7 @@ pub struct NsEngine {
     a_erb: [f32; NB_ERB],
     b_erb: [f32; NB_ERB],
     g_erb: [f32; NB_ERB],
+    bwe_declip: Option<Box<BweDeclipState>>,
 }
 
 impl NsEngine {
@@ -141,6 +146,7 @@ impl NsEngine {
         let has_signed_eq = (weights.cfg.flags & FLAG_SIGNED_EQ) != 0;
         let has_erb_boost = (weights.cfg.flags & FLAG_ERB_BOOST) != 0 || has_signed_eq;
         let has_speaker_film = (weights.cfg.flags & FLAG_SPEAKER_FILM) != 0 && weights.spk_film.is_some();
+        let has_bwe_declip = (weights.cfg.flags & FLAG_BWE_DECLIP) != 0 && weights.bwe_declip.is_some();
         let corr_in_dim = if has_signed_eq {
             CORR_IN_MAX
         } else {
@@ -286,6 +292,11 @@ impl NsEngine {
             a_erb: [0.0; NB_ERB],
             b_erb: [0.0; NB_ERB],
             g_erb: [1.0; NB_ERB],
+            bwe_declip: if has_bwe_declip {
+                Some(Box::new(BweDeclipState::new()))
+            } else {
+                None
+            },
         };
         engine.reset();
         Some(engine)
@@ -313,6 +324,9 @@ impl NsEngine {
         self.corr_gru_h = [0.0; CORR_HID];
         self.mic_tilt_state = [0.0; NB_ERB];
         self.eq_db_state = [0.0; NB_ERB];
+        if let Some(bd) = self.bwe_declip.as_mut() {
+            bd.reset();
+        }
         self.frame_idx = 0;
     }
 
@@ -373,11 +387,23 @@ impl NsEngine {
     }
 
     pub fn process_frame(&mut self, input: &[f32; HOP_LEN], output: &mut [f32; HOP_LEN]) {
+        let mut sanitized = [0.0f32; HOP_LEN];
+        for i in 0..HOP_LEN {
+            let v = input[i];
+            sanitized[i] = if v.is_finite() { v } else { 0.0 };
+        }
+        let frame_in: &[f32; HOP_LEN] = if let (Some(bd), Some(bd_w)) =
+            (self.bwe_declip.as_mut(), self.weights.bwe_declip.as_ref())
+        {
+            bd.pre_process_hop(&sanitized, bd_w, &self.window, &mut self.fft)
+        } else {
+            &sanitized
+        };
         for i in 0..HOP_LEN {
             self.stft_in[i] = self.prev_pcm[i] * self.window[i];
-            self.stft_in[HOP_LEN + i] = input[i] * self.window[HOP_LEN + i];
+            self.stft_in[HOP_LEN + i] = frame_in[i] * self.window[HOP_LEN + i];
         }
-        self.prev_pcm.copy_from_slice(input);
+        self.prev_pcm.copy_from_slice(frame_in);
 
         self.fft.rfft(&self.stft_in, &mut self.spec_re, &mut self.spec_im);
         for f in 0..FREQ_BINS {
@@ -960,6 +986,23 @@ impl NsEngine {
             let yi = self.sy_im[f];
             self.s_hat_re[f] += (dr * yr - di * yi) * tp;
             self.s_hat_im[f] += (dr * yi + di * yr) * tp;
+        }
+
+        if let (Some(bd), Some(bd_w)) =
+            (self.bwe_declip.as_mut(), self.weights.bwe_declip.as_ref())
+        {
+            let f_tilt_slice = &self.corr_in_vec[EMB_DIM + 2 * NB_ERB..EMB_DIM + 3 * NB_ERB];
+            bd.apply_bwe_frame(
+                bd_w,
+                &mut self.s_hat_re,
+                &mut self.s_hat_im,
+                &ex,
+                f_tilt_slice,
+                eps_t,
+                &self.erb_starts,
+                &self.erb_lens,
+                &self.bin_to_erb,
+            );
         }
 
         self.fft.irfft_unscaled(&self.s_hat_re, &self.s_hat_im, &mut self.time_out);

@@ -18,6 +18,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+pub mod bwe_declip;
 pub mod engine;
 pub mod fft;
 pub mod math;

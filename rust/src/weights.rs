@@ -8,7 +8,9 @@ pub const FORMAT_VERSION_V6: u32 = 6;
 pub const FLAG_ERB_BOOST: u32 = 1 << 0;
 pub const FLAG_SIGNED_EQ: u32 = 1 << 1;
 pub const FLAG_SPEAKER_FILM: u32 = 1 << 2;
-pub const KNOWN_V6_FLAGS: u32 = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM;
+pub const FLAG_BWE_DECLIP: u32 = 1 << 3;
+pub const KNOWN_V6_FLAGS: u32 =
+    FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP;
 pub const SPK_EMB_DIM: usize = 128;
 pub const FILM_TOTAL_DIM: usize = 1856;
 pub const DTYPE_FP32: u32 = 0;
@@ -68,6 +70,24 @@ pub struct SpeakerFilmWeights {
     pub fc2: LinearWeights,
 }
 
+pub struct DeclipBlockWeights {
+    pub dw_w: Vec<f32>,
+    pub dw_b: Vec<f32>,
+    pub pw_w: Vec<f32>,
+    pub pw_b: Vec<f32>,
+}
+
+pub struct BweDeclipWeights {
+    pub declip_in_w: Vec<f32>,
+    pub declip_in_b: Vec<f32>,
+    pub declip_blocks: [DeclipBlockWeights; 5],
+    pub declip_out_w: Vec<f32>,
+    pub declip_out_b: Vec<f32>,
+    pub bwe_in: LinearWeights,
+    pub bwe_gru: GruWeights,
+    pub bwe_out: LinearWeights,
+}
+
 pub struct Weights {
     pub cfg: ModelConfig,
     pub erb_widths: Vec<u32>,
@@ -109,6 +129,7 @@ pub struct Weights {
     pub corr_gru: GruWeights,
     pub corr_out: LinearWeights,
     pub spk_film: Option<SpeakerFilmWeights>,
+    pub bwe_declip: Option<BweDeclipWeights>,
 }
 
 #[inline]
@@ -251,6 +272,9 @@ impl<'a> Cursor<'a> {
             }
             _ => return None,
         };
+        if out.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
         self.tensor_count += 1;
         Some(out)
     }
@@ -328,11 +352,10 @@ impl Weights {
         }
 
         let has_speaker_film = (flags & FLAG_SPEAKER_FILM) != 0;
-        let expected_num_tensors = if has_speaker_film {
-            EXPECTED_NUM_TENSORS + 4
-        } else {
-            EXPECTED_NUM_TENSORS
-        };
+        let has_bwe_declip = (flags & FLAG_BWE_DECLIP) != 0;
+        let expected_num_tensors = EXPECTED_NUM_TENSORS
+            + if has_speaker_film { 4 } else { 0 }
+            + if has_bwe_declip { 32 } else { 0 };
         if sample_rate != EXPECTED_SR
             || fft_size != EXPECTED_FFT
             || hop_len != EXPECTED_HOP
@@ -442,6 +465,37 @@ impl Weights {
             None
         };
 
+        let bwe_declip = if has_bwe_declip {
+            let declip_in_w = cur.read_tensor(DTYPE_FP16, 64, 5)?;
+            let declip_in_b = cur.read_tensor(DTYPE_FP32, 16, 1)?;
+            let mut blks: Vec<DeclipBlockWeights> = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let dw_w = cur.read_tensor(DTYPE_FP16, 16, 5)?;
+                let dw_b = cur.read_tensor(DTYPE_FP32, 16, 1)?;
+                let pw_w = cur.read_tensor(DTYPE_FP16, 256, 1)?;
+                let pw_b = cur.read_tensor(DTYPE_FP32, 16, 1)?;
+                blks.push(DeclipBlockWeights { dw_w, dw_b, pw_w, pw_b });
+            }
+            let declip_blocks: [DeclipBlockWeights; 5] = blks.try_into().ok()?;
+            let declip_out_w = cur.read_tensor(DTYPE_FP16, 32, 1)?;
+            let declip_out_b = cur.read_tensor(DTYPE_FP32, 2, 1)?;
+            let bwe_in = cur.read_linear(64, 4 * nb_erb)?;
+            let bwe_gru = cur.read_gru(DTYPE_FP16, 64, 64)?;
+            let bwe_out = cur.read_linear(3 + 3 * nb_erb, 64)?;
+            Some(BweDeclipWeights {
+                declip_in_w,
+                declip_in_b,
+                declip_blocks,
+                declip_out_w,
+                declip_out_b,
+                bwe_in,
+                bwe_gru,
+                bwe_out,
+            })
+        } else {
+            None
+        };
+
         if cur.tensor_count != num_tensors || cur.pos != data.len() - HEADER_SIZE {
             return None;
         }
@@ -487,6 +541,7 @@ impl Weights {
             corr_gru,
             corr_out,
             spk_film,
+            bwe_declip,
         })
     }
 }

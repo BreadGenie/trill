@@ -60,10 +60,15 @@ fn load_golden(path: &Path) -> GoldenVectors {
 
 fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+    let mut m = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        assert!(x.is_finite() && y.is_finite(), "non-finite value in parity comparison: x={x}, y={y}");
+        let d = (x - y).abs();
+        if d > m {
+            m = d;
+        }
+    }
+    m
 }
 
 #[test]
@@ -453,4 +458,113 @@ fn test_m2_enrollment_input_validation_guards() {
     assert!(out_emb.iter().all(|v| v.is_finite()));
     let norm: f32 = out_emb.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+}
+
+#[test]
+fn test_golden_parity_m3_bwe_declip() {
+    let m3_weights_path = Path::new("/tmp/ns-golden-m3/model_v6_m3.sflt");
+    let gen_golden_path = Path::new("/tmp/ns-golden-m3/golden_m3_general.bin");
+    let enr_golden_path = Path::new("/tmp/ns-golden-m3/golden_m3_enrolled.bin");
+    if !m3_weights_path.exists() || !gen_golden_path.exists() || !enr_golden_path.exists() {
+        println!("skipping M3 golden parity: /tmp/ns-golden-m3 fixtures not present");
+        return;
+    }
+    let weights = fs::read(m3_weights_path).expect("read m3 weights");
+    let mut engine = NsEngine::from_weights_bytes(&weights).expect("create m3 engine");
+
+    // 1. General mode (BWE + Declip active, no speaker embedding)
+    let g_gen = load_golden(gen_golden_path);
+    let mut out = vec![0.0f32; g_gen.num_frames * HOP_LEN];
+    let mut in_frame = [0.0f32; HOP_LEN];
+    let mut out_frame = [0.0f32; HOP_LEN];
+    for t in 0..g_gen.num_frames {
+        in_frame.copy_from_slice(&g_gen.input_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+        engine.process_frame(&in_frame, &mut out_frame);
+        out[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+    }
+    let err_gen = max_abs_err(&out, &g_gen.out_pcm);
+    println!("SFLT v6 M3 (general) max abs error vs PyTorch: {err_gen:.3e}");
+    assert!(err_gen < 1e-4, "M3 general parity failed: {err_gen}");
+
+    // Verify reset() restores exact bit-identical output (all Declip/BWE/PRNG state cleared)
+    engine.reset();
+    let mut out2 = vec![0.0f32; g_gen.num_frames * HOP_LEN];
+    for t in 0..g_gen.num_frames {
+        in_frame.copy_from_slice(&g_gen.input_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+        engine.process_frame(&in_frame, &mut out_frame);
+        out2[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+    }
+    assert_eq!(max_abs_err(&out, &out2), 0.0, "M3 reset() did not restore exact state");
+
+    // 2. Enrolled mode (M3 BWE+Declip + M2 Speaker FiLM active simultaneously)
+    let raw = fs::read(enr_golden_path).expect("read golden_m3_enrolled");
+    assert_eq!(&raw[0..4], b"ERGV");
+    let num_frames = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let flags = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+    assert_eq!(flags, 1, "expected speaker embedding flag in golden_m3_enrolled");
+    let emb_off = 24;
+    let pcm_off = emb_off + trill_wasm::SPK_EMB_DIM * 4;
+    let n_pcm = num_frames * HOP_LEN;
+    let emb: Vec<f32> = raw[emb_off..pcm_off]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let inp_pcm: Vec<f32> = raw[pcm_off..pcm_off + n_pcm * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let ref_out: Vec<f32> = raw[pcm_off + n_pcm * 4..pcm_off + 2 * n_pcm * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    engine.reset();
+    assert!(engine.set_speaker_embedding(&emb));
+    let mut out_enr = vec![0.0f32; n_pcm];
+    for t in 0..num_frames {
+        in_frame.copy_from_slice(&inp_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+        engine.process_frame(&in_frame, &mut out_frame);
+        out_enr[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+    }
+    let err_enr = max_abs_err(&out_enr, &ref_out);
+    println!("SFLT v6 M3 (enrolled) max abs error vs PyTorch: {err_enr:.3e}");
+    assert!(err_enr < 1e-4, "M3 enrolled parity failed: {err_enr}");
+
+    // 3. Optional active 8 kHz / 16 kHz / combined BWE golden vectors (exercises active HF synthesis)
+    for (label, fname) in [
+        ("active 8k BWE", "golden_m3_bwe8k.bin"),
+        ("active 16k BWE", "golden_m3_bwe16k.bin"),
+        ("combined 8k+clip", "golden_m3_comb.bin"),
+    ] {
+        let p = Path::new("/tmp/ns-golden-m3").join(fname);
+        if p.exists() {
+            let g = load_golden(&p);
+            engine.reset();
+            engine.clear_speaker_embedding();
+            let mut out_g = vec![0.0f32; g.num_frames * HOP_LEN];
+            for t in 0..g.num_frames {
+                in_frame.copy_from_slice(&g.input_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+                engine.process_frame(&in_frame, &mut out_frame);
+                out_g[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+            }
+            let err_g = max_abs_err(&out_g, &g.out_pcm);
+            println!("SFLT v6 M3 ({label}) max abs error vs PyTorch: {err_g:.3e}");
+            assert!(err_g < 1e-4, "M3 {label} parity failed: {err_g}");
+        }
+    }
+
+    // 4. NaN PCM injection must NOT persistently poison M3 state across subsequent valid frames!
+    engine.reset();
+    let mut nan_frame = [0.05f32; HOP_LEN];
+    nan_frame[42] = f32::NAN;
+    engine.process_frame(&nan_frame, &mut out_frame);
+    assert!(out_frame.iter().all(|v| v.is_finite()), "NaN PCM poisoned immediate frame");
+    let valid_frame = [0.05f32; HOP_LEN];
+    for t in 0..100 {
+        engine.process_frame(&valid_frame, &mut out_frame);
+        assert!(
+            out_frame.iter().all(|v| v.is_finite()),
+            "NaN PCM persistently poisoned M3 state at valid frame {t}"
+        );
+    }
 }
