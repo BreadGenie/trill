@@ -17,6 +17,59 @@ from .df3_dsp import (
 from .qat import QATController, eval_simulated_int8
 
 
+FILM_TAPS: Tuple[Tuple[str, int], ...] = (
+    ("enc_pre", 512),
+    ("enc_post", 512),
+    ("erb_dec", 512),
+    ("df_dec", 256),
+    ("corr", 64),
+)
+FILM_TOTAL_DIM = sum(d for _, d in FILM_TAPS)  # 1856
+FILM_SCALE = 1.5
+
+
+class SpeakerFilmNet(nn.Module):
+    """Maps a 128-d L2-normalized speaker embedding to 5 bounded (gamma, beta) FiLM vectors.
+
+    Precomputed once per enrollment in real-time inference (zero per-frame matmuls).
+    """
+
+    def __init__(self, spk_dim: int = 128, hidden_dim: int = 128):
+        super().__init__()
+        self.spk_dim = spk_dim
+        self.hidden_dim = hidden_dim
+        self.fc1 = nn.Linear(spk_dim, hidden_dim)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(hidden_dim, 2 * FILM_TOTAL_DIM)
+        with torch.no_grad():
+            # Small non-zero init preserves near-identity at step 0 while keeping fc1 gradients live.
+            nn.init.normal_(self.fc2.weight, mean=0.0, std=1e-3)
+            self.fc2.bias.zero_()
+
+    def forward(
+        self,
+        spk_emb: Tensor,
+        spk_mask: Tensor | None = None,
+    ) -> Dict[str, Tuple[Tensor, Tensor]]:
+        h = self.act(self.fc1(spk_emb.float()))
+        raw = self.fc2(h)
+        raw_g = raw[..., :FILM_TOTAL_DIM]
+        raw_b = raw[..., FILM_TOTAL_DIM:]
+        dg = FILM_SCALE * torch.tanh(raw_g)
+        b = FILM_SCALE * torch.tanh(raw_b)
+        if spk_mask is not None:
+            m = spk_mask.to(device=dg.device, dtype=dg.dtype).view(-1, 1)
+            dg = dg * m
+            b = b * m
+        g = 1.0 + dg
+        out: Dict[str, Tuple[Tensor, Tensor]] = {}
+        pos = 0
+        for name, dim in FILM_TAPS:
+            out[name] = (g[..., pos : pos + dim], b[..., pos : pos + dim])
+            pos += dim
+        return out
+
+
 def build_cosine_taper(nb_df: int = NB_DF, flat_end: int = 80) -> Tensor:
     taper = torch.ones(nb_df, dtype=torch.float32)
     fade_len = nb_df - 1 - flat_end
@@ -144,6 +197,7 @@ class LearnedCorrectionNet(nn.Module):
         erb_fb: Tensor,
         erb_inv_fb: Tensor,
         return_gates: bool = False,
+        film_corr: Tuple[Tensor, Tensor] | None = None,
     ) -> Tensor | Tuple[Tensor, Dict[str, Tensor]]:
         with torch.amp.autocast(device_type=spec_x.device.type, enabled=False):
             sx = spec_x.to(dtype=torch.complex64)
@@ -153,6 +207,9 @@ class LearnedCorrectionNet(nn.Module):
             inp = torch.cat([emb.float(), band_feats], dim=-1)
 
             h = self.corr_act(self.corr_in(inp))
+            if film_corr is not None:
+                fg, fb = film_corr
+                h = h * fg.unsqueeze(1) + fb.unsqueeze(1)
             self.corr_gru.flatten_parameters()
             h, _ = self.corr_gru(h)
             raw = self.corr_out(h)
@@ -216,6 +273,8 @@ class SuiteFilterV5(nn.Module):
         max_atten: float | None = None,
         max_boost: float = 1.5,
         max_eq_db: float | None = None,
+        enable_speaker_film: bool = False,
+        spk_dim: int = 128,
     ):
         super().__init__()
         self.df3 = df3 if df3 is not None else DF3Core()
@@ -224,6 +283,8 @@ class SuiteFilterV5(nn.Module):
         resolved_eq_db = (12.0 if self.erb_boost_enabled else 0.0) if max_eq_db is None else float(max_eq_db)
         resolved_boost = 0.0 if resolved_eq_db > 0.0 else (float(max_boost) if self.erb_boost_enabled else 0.0)
         self.signed_eq_enabled = resolved_eq_db > 0.0
+        self.speaker_film_enabled = bool(enable_speaker_film)
+        self.spk_film: SpeakerFilmNet | None = SpeakerFilmNet(spk_dim=spk_dim) if self.speaker_film_enabled else None
         self.correction = LearnedCorrectionNet(
             emb_dim=512,
             nb_erb=self.df3.nb_erb,
@@ -249,6 +310,8 @@ class SuiteFilterV5(nn.Module):
         max_atten: float | None = None,
         max_boost: float = 1.5,
         max_eq_db: float | None = None,
+        enable_speaker_film: bool = False,
+        spk_dim: int = 128,
     ) -> "SuiteFilterV5":
         df3 = load_df3_from_zip(zip_path, strict=True, device=device)
         model = cls(
@@ -258,6 +321,8 @@ class SuiteFilterV5(nn.Module):
             max_atten=max_atten,
             max_boost=max_boost,
             max_eq_db=max_eq_db,
+            enable_speaker_film=enable_speaker_film,
+            spk_dim=spk_dim,
         )
         if device is not None:
             model = model.to(device)
@@ -267,8 +332,15 @@ class SuiteFilterV5(nn.Module):
         super().train(mode)
         if self.backbone_frozen:
             self.df3.eval()
+            if mode and self.speaker_film_enabled:
+                # cuDNN requires RNN modules to be in training mode to backprop through them into enc_pre FiLM.
+                self.df3.enc.emb_gru.gru.train()
+                self.df3.erb_dec.emb_gru.gru.train()
+                self.df3.df_dec.df_gru.gru.train()
         elif self.decoders_only:
             self.df3.enc.eval()
+            if mode and self.speaker_film_enabled:
+                self.df3.enc.emb_gru.gru.train()
         return self
 
     def freeze_backbone(self) -> None:
@@ -277,6 +349,8 @@ class SuiteFilterV5(nn.Module):
         self.df3.requires_grad_(False)
         self.df3.eval()
         self.correction.requires_grad_(True)
+        if self.spk_film is not None:
+            self.spk_film.requires_grad_(True)
 
     def unfreeze_decoders(self) -> None:
         self.backbone_frozen = False
@@ -288,6 +362,8 @@ class SuiteFilterV5(nn.Module):
         self.df3.erb_dec.train(self.training)
         self.df3.df_dec.train(self.training)
         self.correction.requires_grad_(True)
+        if self.spk_film is not None:
+            self.spk_film.requires_grad_(True)
 
     def unfreeze_all(self) -> None:
         self.backbone_frozen = False
@@ -295,6 +371,8 @@ class SuiteFilterV5(nn.Module):
         self.df3.requires_grad_(True)
         self.df3.train(self.training)
         self.correction.requires_grad_(True)
+        if self.spk_film is not None:
+            self.spk_film.requires_grad_(True)
 
     def set_qat(self, enabled: bool) -> None:
         self._qat_controller.set_enabled(enabled)
@@ -311,17 +389,21 @@ class SuiteFilterV5(nn.Module):
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
         df3_total = sum(p.numel() for p in self.df3.parameters())
         corr_total = sum(p.numel() for p in self.correction.parameters())
+        film_total = sum(p.numel() for p in self.spk_film.parameters()) if self.spk_film is not None else 0
         return {
             "total": int(total),
             "trainable": int(trainable),
             "df3": int(df3_total),
             "correction": int(corr_total),
+            "spk_film": int(film_total),
         }
 
     def forward(
         self,
         wav: Tensor,
         return_aux: bool = False,
+        spk_emb: Tensor | None = None,
+        spk_mask: Tensor | None = None,
     ) -> Tensor | Tuple[Tensor, Dict[str, Tensor]]:
         squeeze = wav.ndim == 1
         x = wav.unsqueeze(0) if squeeze else wav
@@ -334,13 +416,26 @@ class SuiteFilterV5(nn.Module):
                 hop_size=self.df3.hop_size,
                 extra_frames=1,
             )
-            if self.backbone_frozen:
+            film: Dict[str, Tuple[Tensor, Tensor]] | None = None
+            if self.spk_film is not None and spk_emb is not None:
+                emb_in = spk_emb.unsqueeze(0) if spk_emb.ndim == 1 else spk_emb
+                film = self.spk_film(emb_in, spk_mask=spk_mask)
+
+            if self.backbone_frozen and film is None:
                 with torch.no_grad():
                     spec_y, emb, erb_mask, lsnr = self.df3.forward_spec(spec_x, streaming_gru_init=True)
             else:
-                spec_y, emb, erb_mask, lsnr = self.df3.forward_spec(spec_x, streaming_gru_init=True)
+                spec_y, emb, erb_mask, lsnr = self.df3.forward_spec(spec_x, streaming_gru_init=True, film=film)
 
-            s_hat = self.correction(spec_x, spec_y, emb, self.df3.erb_fb, self.df3.erb_inv_fb)
+            film_corr = film["corr"] if film is not None else None
+            s_hat = self.correction(
+                spec_x,
+                spec_y,
+                emb,
+                self.df3.erb_fb,
+                self.df3.erb_inv_fb,
+                film_corr=film_corr,
+            )
             trim = self.df3.fft_size - self.df3.hop_size
             est_wav = df3_istft(
                 s_hat,

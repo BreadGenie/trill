@@ -267,3 +267,190 @@ fn test_v6_soft_limiter_prevents_hot_clipping() {
         "hot v6 output unexpectedly attenuated: max_out={max_out}"
     );
 }
+
+#[test]
+fn test_golden_parity_m2_and_spkenc() {
+    let spk_weights_path = Path::new("/tmp/ns-golden-m2/trill_spkenc.sflt");
+    let spk_golden_path = Path::new("/tmp/ns-golden-m2/golden_spkenc.bin");
+    if spk_weights_path.exists() && spk_golden_path.exists() {
+        let w = fs::read(spk_weights_path).expect("read spkenc weights");
+        let mut enc = trill_wasm::SpkEncoder::from_weights_bytes(&w).expect("create spkenc");
+        let raw = fs::read(spk_golden_path).expect("read golden_spkenc");
+        assert_eq!(&raw[0..4], b"SPKG");
+        let n_pcm = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let emb_dim = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        assert_eq!(emb_dim, trill_wasm::SPK_EMB_DIM);
+        let pcm_bytes = &raw[20..20 + n_pcm * 4];
+        let emb_bytes = &raw[20 + n_pcm * 4..20 + (n_pcm + emb_dim) * 4];
+        let pcm: Vec<f32> = pcm_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let ref_emb: Vec<f32> = emb_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut out_emb = [0.0f32; trill_wasm::SPK_EMB_DIM];
+        assert!(enc.enroll_pcm(&pcm, &mut out_emb));
+        let err = max_abs_err(&out_emb, &ref_emb);
+        let dot: f32 = out_emb.iter().zip(ref_emb.iter()).map(|(a, b)| a * b).sum();
+        println!("SpkEnc max abs error vs PyTorch: {err:.3e}, cosine={dot:.6}");
+        assert!(err < 1e-3, "SpkEnc parity failed: err={err}");
+        assert!(dot > 0.9999, "SpkEnc cosine parity failed: dot={dot}");
+    } else {
+        println!("skipping SpkEnc golden parity: /tmp/ns-golden-m2/golden_spkenc.bin not present");
+    }
+
+    let m2_weights_path = Path::new("/tmp/ns-golden-m2/model_v6_m2.sflt");
+    let gen_golden_path = Path::new("/tmp/ns-golden-m2/golden_m2_general.bin");
+    let enr_golden_path = Path::new("/tmp/ns-golden-m2/golden_m2_enrolled.bin");
+    if !m2_weights_path.exists() || !gen_golden_path.exists() || !enr_golden_path.exists() {
+        println!("skipping M2 golden parity: /tmp/ns-golden-m2 fixtures not present");
+        return;
+    }
+    let weights = fs::read(m2_weights_path).expect("read m2 weights");
+    let mut engine = NsEngine::from_weights_bytes(&weights).expect("create m2 engine");
+
+    // 1. General mode (no speaker embedding)
+    let g_gen = load_golden(gen_golden_path);
+    let mut out = vec![0.0f32; g_gen.num_frames * HOP_LEN];
+    let mut in_frame = [0.0f32; HOP_LEN];
+    let mut out_frame = [0.0f32; HOP_LEN];
+    for t in 0..g_gen.num_frames {
+        in_frame.copy_from_slice(&g_gen.input_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+        engine.process_frame(&in_frame, &mut out_frame);
+        out[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+    }
+    let err_gen = max_abs_err(&out, &g_gen.out_pcm);
+    println!("SFLT v6 M2 (general) max abs error vs PyTorch: {err_gen:.3e}");
+    assert!(err_gen < 1e-4, "M2 general parity failed: {err_gen}");
+
+    // 2. Enrolled mode (128-d speaker embedding prefixed in ERGV flags=1)
+    let raw = fs::read(enr_golden_path).expect("read golden_m2_enrolled");
+    assert_eq!(&raw[0..4], b"ERGV");
+    let num_frames = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let flags = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+    assert_eq!(flags, 1, "expected speaker embedding flag in golden_m2_enrolled");
+    let emb_off = 24;
+    let pcm_off = emb_off + trill_wasm::SPK_EMB_DIM * 4;
+    let n_pcm = num_frames * HOP_LEN;
+    let emb: Vec<f32> = raw[emb_off..pcm_off]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let inp_pcm: Vec<f32> = raw[pcm_off..pcm_off + n_pcm * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let ref_out: Vec<f32> = raw[pcm_off + n_pcm * 4..pcm_off + 2 * n_pcm * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    engine.reset();
+    assert!(engine.set_speaker_embedding(&emb));
+    let mut out_enr = vec![0.0f32; n_pcm];
+    for t in 0..num_frames {
+        in_frame.copy_from_slice(&inp_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+        engine.process_frame(&in_frame, &mut out_frame);
+        out_enr[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+    }
+    let err_enr = max_abs_err(&out_enr, &ref_out);
+    println!("SFLT v6 M2 (enrolled) max abs error vs PyTorch: {err_enr:.3e}");
+    assert!(err_enr < 1e-4, "M2 enrolled parity failed: {err_enr}");
+}
+
+#[test]
+fn test_m2_enrollment_input_validation_guards() {
+    let m2_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/trill_v6_m2.sflt");
+    let spk_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/trill_spkenc.sflt");
+    assert!(m2_path.exists() && spk_path.exists());
+
+    // 1. NsEngine must reject NaN, Inf, zero-norm, and wrong-length embeddings without poisoning audio.
+    let mut engine = NsEngine::from_weights_bytes(&fs::read(&m2_path).unwrap()).unwrap();
+    let mut nan_emb = [0.0f32; trill_wasm::SPK_EMB_DIM];
+    nan_emb[0] = f32::NAN;
+    nan_emb[1] = 1.0;
+    assert!(!engine.set_speaker_embedding(&nan_emb), "must reject NaN embedding");
+
+    let mut inf_emb = [0.0f32; trill_wasm::SPK_EMB_DIM];
+    inf_emb[0] = f32::INFINITY;
+    assert!(!engine.set_speaker_embedding(&inf_emb), "must reject Inf embedding");
+
+    let zero_emb = [0.0f32; trill_wasm::SPK_EMB_DIM];
+    assert!(!engine.set_speaker_embedding(&zero_emb), "must reject zero-norm embedding");
+
+    assert!(!engine.set_speaker_embedding(&[1.0f32; 16]), "must reject wrong-length embedding");
+
+    // Process frames after rejected embeddings: output must remain completely finite.
+    let mut in_frame = [0.0f32; HOP_LEN];
+    for i in 0..HOP_LEN {
+        in_frame[i] = 0.15 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 48000.0).sin();
+    }
+    let mut out_frame = [0.0f32; HOP_LEN];
+    for _ in 0..8 {
+        engine.process_frame(&in_frame, &mut out_frame);
+        assert!(out_frame.iter().all(|v| v.is_finite()), "audio poisoned after invalid embedding");
+    }
+
+    // 1b. WASM FFI null-ptr or zero-len replacement must clear prior speaker conditioning (no stale speaker).
+    let weights_bytes = fs::read(&m2_path).unwrap();
+    let ptr = trill_wasm::wasm_api::ns_create(weights_bytes.as_ptr(), weights_bytes.len());
+    assert!(!ptr.is_null());
+    let mut valid_emb = [0.0f32; trill_wasm::SPK_EMB_DIM];
+    valid_emb[0] = 1.0;
+
+    // Baseline general-mode output
+    let mut gen_out = [0.0f32; HOP_LEN];
+    for _ in 0..6 {
+        trill_wasm::wasm_api::ns_process_frame(ptr, in_frame.as_ptr(), gen_out.as_mut_ptr());
+    }
+
+    // Activate speaker, then attempt null-ptr replacement -> must return 0 AND revert to general mode.
+    assert_eq!(trill_wasm::wasm_api::ns_set_speaker_embedding(ptr, valid_emb.as_ptr(), valid_emb.len()), 1);
+    assert_eq!(trill_wasm::wasm_api::ns_set_speaker_embedding(ptr, std::ptr::null(), valid_emb.len()), 0);
+    trill_wasm::wasm_api::ns_reset(ptr);
+    let mut after_null_out = [0.0f32; HOP_LEN];
+    for _ in 0..6 {
+        trill_wasm::wasm_api::ns_process_frame(ptr, in_frame.as_ptr(), after_null_out.as_mut_ptr());
+    }
+    assert_eq!(max_abs_err(&gen_out, &after_null_out), 0.0, "null-ptr replacement retained stale speaker");
+
+    // Activate speaker, then attempt zero-len replacement -> must return 0 AND revert to general mode.
+    assert_eq!(trill_wasm::wasm_api::ns_set_speaker_embedding(ptr, valid_emb.as_ptr(), valid_emb.len()), 1);
+    assert_eq!(trill_wasm::wasm_api::ns_set_speaker_embedding(ptr, valid_emb.as_ptr(), 0), 0);
+    trill_wasm::wasm_api::ns_reset(ptr);
+    let mut after_zero_out = [0.0f32; HOP_LEN];
+    for _ in 0..6 {
+        trill_wasm::wasm_api::ns_process_frame(ptr, in_frame.as_ptr(), after_zero_out.as_mut_ptr());
+    }
+    assert_eq!(max_abs_err(&gen_out, &after_zero_out), 0.0, "zero-len replacement retained stale speaker");
+    trill_wasm::wasm_api::ns_destroy(ptr);
+
+    // 2. SpkEncoder must reject silence, too-short audio, and non-finite PCM.
+    let mut enc = trill_wasm::SpkEncoder::from_weights_bytes(&fs::read(&spk_path).unwrap()).unwrap();
+    let mut out_emb = [0.0f32; trill_wasm::SPK_EMB_DIM];
+
+    let sr = trill_wasm::SAMPLE_RATE;
+    let silence_1s = vec![0.0f32; sr];
+    assert!(!enc.enroll_pcm(&silence_1s, &mut out_emb), "must reject 1s silence");
+
+    let mut nan_pcm = vec![0.05f32; sr];
+    nan_pcm[100] = f32::NAN;
+    assert!(!enc.enroll_pcm(&nan_pcm, &mut out_emb), "must reject NaN PCM");
+
+    let short_pcm = vec![0.1f32; 4800]; // 0.1s
+    assert!(!enc.enroll_pcm(&short_pcm, &mut out_emb), "must reject <0.5s audio");
+
+    // Valid voiced signal (>=1s) must succeed and return finite unit vector.
+    let mut voiced = vec![0.0f32; sr];
+    for i in 0..sr {
+        let t = i as f32 / sr as f32;
+        voiced[i] = 0.12 * (2.0 * std::f32::consts::PI * 160.0 * t).sin()
+            + 0.06 * (2.0 * std::f32::consts::PI * 320.0 * t).sin();
+    }
+    assert!(enc.enroll_pcm(&voiced, &mut out_emb), "must accept valid speech-like PCM");
+    assert!(out_emb.iter().all(|v| v.is_finite()));
+    let norm: f32 = out_emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+}

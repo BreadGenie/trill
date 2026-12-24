@@ -26,7 +26,7 @@ from .df3_dsp import (
     erb_widths,
     vorbis_window,
 )
-from .model import SuiteFilterV5
+from .model import FILM_SCALE, FILM_TAPS, FILM_TOTAL_DIM, SuiteFilterV5
 
 
 def _conv_bn_fold(conv: torch.nn.Conv2d, bn: torch.nn.BatchNorm2d) -> Tuple[Tensor, Tensor]:
@@ -132,6 +132,11 @@ def extract_fused_params(model: SuiteFilterV5) -> Dict[str, Tensor]:
     p["corr.gru.b_hh_l0"] = corr.corr_gru.bias_hh_l0.detach().float().contiguous()
     p["corr.out.w"] = corr.corr_out.weight.detach().float().contiguous()
     p["corr.out.b"] = corr.corr_out.bias.detach().float().contiguous()
+    if model.spk_film is not None:
+        p["spk.film.w1"] = model.spk_film.fc1.weight.detach().float().contiguous()
+        p["spk.film.b1"] = model.spk_film.fc1.bias.detach().float().contiguous()
+        p["spk.film.w2"] = model.spk_film.fc2.weight.detach().float().contiguous()
+        p["spk.film.b2"] = model.spk_film.fc2.bias.detach().float().contiguous()
     return p
 
 
@@ -200,7 +205,45 @@ class StreamingSuiteFilterV5:
         self.eq_smooth_alpha = 0.85
         self.max_cplx_scale = 0.15
         self.lookahead = CONV_LOOKAHEAD
+        self.speaker_film_enabled = "spk.film.w1" in self.params
+        self.film_cache: Dict[str, Tuple[Tensor, Tensor]] | None = None
         self.reset()
+
+    def set_speaker_embedding(self, spk_emb: np.ndarray | Tensor | None) -> bool:
+        if spk_emb is None:
+            self.film_cache = None
+            return True
+        if not self.speaker_film_enabled:
+            self.film_cache = None
+            return False
+        if isinstance(spk_emb, np.ndarray):
+            emb = torch.from_numpy(spk_emb.astype(np.float32, copy=False))
+        else:
+            emb = spk_emb.detach().float().cpu()
+        emb = emb.reshape(-1)
+        if emb.numel() != 128 or not bool(torch.isfinite(emb).all().item()):
+            self.film_cache = None
+            return False
+        norm_sq = float(emb.pow(2).sum().item())
+        if not math.isfinite(norm_sq) or norm_sq < 0.01 or norm_sq > 100.0:
+            self.film_cache = None
+            return False
+        emb = emb / math.sqrt(norm_sq)
+        p = self.params
+        h = F.silu(F.linear(emb, p["spk.film.w1"], p["spk.film.b1"]))
+        raw = F.linear(h, p["spk.film.w2"], p["spk.film.b2"])
+        g = 1.0 + FILM_SCALE * torch.tanh(raw[:FILM_TOTAL_DIM])
+        b = FILM_SCALE * torch.tanh(raw[FILM_TOTAL_DIM:])
+        cache: Dict[str, Tuple[Tensor, Tensor]] = {}
+        pos = 0
+        for name, dim in FILM_TAPS:
+            cache[name] = (g[pos : pos + dim].clone(), b[pos : pos + dim].clone())
+            pos += dim
+        self.film_cache = cache
+        return True
+
+    def clear_speaker_embedding(self) -> None:
+        self.film_cache = None
 
     @classmethod
     def from_model(cls, model: SuiteFilterV5) -> "StreamingSuiteFilterV5":
@@ -292,6 +335,9 @@ class StreamingSuiteFilterV5:
 
         cemb = F.relu(_grouped_linear_row_major(c1.permute(1, 0).reshape(-1), p["enc.df_fc_emb.w"]))
         emb_in = e3.permute(1, 0).reshape(-1) + cemb
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["enc_pre"]
+            emb_in = emb_in * fg + fb
         eh = F.relu(_grouped_linear_row_major(emb_in, p["enc.emb_gru.linear_in.w"]))
         self.enc_gru_h = _gru_step(
             eh,
@@ -302,6 +348,9 @@ class StreamingSuiteFilterV5:
             p["enc.emb_gru.gru.b_hh_l0"],
         )
         emb = F.relu(_grouped_linear_row_major(self.enc_gru_h, p["enc.emb_gru.linear_out.w"]))
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["enc_post"]
+            emb = emb * fg + fb
 
         dh = F.relu(_grouped_linear_row_major(emb, p["erb_dec.emb_gru.linear_in.w"]))
         self.erb_gru_h0 = _gru_step(
@@ -321,6 +370,9 @@ class StreamingSuiteFilterV5:
             p["erb_dec.emb_gru.gru.b_hh_l1"],
         )
         d_emb = F.relu(_grouped_linear_row_major(self.erb_gru_h1, p["erb_dec.emb_gru.linear_out.w"]))
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["erb_dec"]
+            d_emb = d_emb * fg + fb
         d_emb_cf = d_emb.view(8, 64).permute(1, 0)
 
         p3 = F.relu(e3 * p["erb_dec.conv3p.w"].view(64, 1) + p["erb_dec.conv3p.b"].view(64, 1))
@@ -381,7 +433,11 @@ class StreamingSuiteFilterV5:
             p["df_dec.df_gru.gru.b_hh_l1"],
         )
         fskip = _grouped_linear_row_major(emb, p["df_dec.df_skip.w"])
-        fout = torch.tanh(_grouped_linear_row_major(self.df_gru_h1 + fskip, p["df_dec.df_out.w"]))
+        c_df = self.df_gru_h1 + fskip
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["df_dec"]
+            c_df = c_df * fg + fb
+        fout = torch.tanh(_grouped_linear_row_major(c_df, p["df_dec.df_out.w"]))
         df_coefs = fout.view(NB_DF, DF_ORDER * 2) + c0p.permute(1, 0)
 
         t = self.frame_idx
@@ -438,6 +494,9 @@ class StreamingSuiteFilterV5:
             corr_in = torch.cat([emb, f_y, f_r, f_tilt], dim=0)
 
         ch = F.silu(F.linear(corr_in, p["corr.in.w"], p["corr.in.b"]))
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["corr"]
+            ch = ch * fg + fb
         self.corr_gru_h = _gru_step(
             ch,
             self.corr_gru_h,

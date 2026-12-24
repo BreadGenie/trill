@@ -8,7 +8,7 @@ use crate::simd::{
     conv3x3_fpad1, df_convp_dw, dw_conv1x3, dw_convt1x3_s2, grouped_linear, gru_step, matvec_bias,
     pw_conv_relu, sigmoid_inplace, silu_inplace, tanh_inplace,
 };
-use crate::weights::{Weights, FLAG_ERB_BOOST, FLAG_SIGNED_EQ};
+use crate::weights::{Weights, FILM_TOTAL_DIM, FLAG_ERB_BOOST, FLAG_SIGNED_EQ, FLAG_SPEAKER_FILM, SPK_EMB_DIM};
 
 pub const SAMPLE_RATE: usize = 48000;
 pub const HOP_LEN: usize = 480;
@@ -26,6 +26,12 @@ const CORR_OUT_V5: usize = 2 * NB_ERB + 2 * NB_DF;
 const CORR_OUT_MAX: usize = 3 * NB_ERB + 2 * NB_DF;
 const MIC_TILT_ALPHA: f32 = 0.04;
 const EQ_SMOOTH_ALPHA: f32 = 0.85;
+const FILM_SCALE: f32 = 1.5;
+const FILM_OFF_ENC_PRE: usize = 0;
+const FILM_OFF_ENC_POST: usize = 512;
+const FILM_OFF_ERB_DEC: usize = 1024;
+const FILM_OFF_DF_DEC: usize = 1536;
+const FILM_OFF_CORR: usize = 1792;
 const WNORM: f32 = 1.0 / (N_FFT as f32);
 const TEN_OVER_LN10: f32 = 4.342944819032518;
 
@@ -112,6 +118,10 @@ pub struct NsEngine {
     corr_out_dim: usize,
     has_erb_boost: bool,
     has_signed_eq: bool,
+    has_speaker_film: bool,
+    film_active: bool,
+    film_g: Vec<f32>,
+    film_b: Vec<f32>,
     max_atten: f32,
     max_boost: f32,
     max_eq_db: f32,
@@ -130,6 +140,7 @@ impl NsEngine {
         let weights = Weights::from_bytes(bytes)?;
         let has_signed_eq = (weights.cfg.flags & FLAG_SIGNED_EQ) != 0;
         let has_erb_boost = (weights.cfg.flags & FLAG_ERB_BOOST) != 0 || has_signed_eq;
+        let has_speaker_film = (weights.cfg.flags & FLAG_SPEAKER_FILM) != 0 && weights.spk_film.is_some();
         let corr_in_dim = if has_signed_eq {
             CORR_IN_MAX
         } else {
@@ -260,6 +271,10 @@ impl NsEngine {
             corr_out_dim,
             has_erb_boost,
             has_signed_eq,
+            has_speaker_film,
+            film_active: false,
+            film_g: vec![1.0; FILM_TOTAL_DIM],
+            film_b: vec![0.0; FILM_TOTAL_DIM],
             max_atten,
             max_boost,
             max_eq_db,
@@ -299,6 +314,62 @@ impl NsEngine {
         self.mic_tilt_state = [0.0; NB_ERB];
         self.eq_db_state = [0.0; NB_ERB];
         self.frame_idx = 0;
+    }
+
+    pub fn set_speaker_embedding(&mut self, emb: &[f32]) -> bool {
+        if !self.has_speaker_film || emb.len() != SPK_EMB_DIM {
+            self.film_active = false;
+            return false;
+        }
+        let mut norm_sq = 0.0f32;
+        for &v in emb {
+            if !v.is_finite() {
+                self.film_active = false;
+                return false;
+            }
+            norm_sq += v * v;
+        }
+        if !norm_sq.is_finite() || norm_sq < 0.01 || norm_sq > 100.0 {
+            self.film_active = false;
+            return false;
+        }
+        let spk_w = match self.weights.spk_film.as_ref() {
+            Some(w) => w,
+            None => {
+                self.film_active = false;
+                return false;
+            }
+        };
+        let inv_norm = 1.0 / sqrt_f32(norm_sq);
+        let mut unit_emb = [0.0f32; SPK_EMB_DIM];
+        for i in 0..SPK_EMB_DIM {
+            unit_emb[i] = emb[i] * inv_norm;
+        }
+        let mut h = [0.0f32; 128];
+        matvec_bias(&mut h, &spk_w.fc1.weight, &unit_emb, &spk_w.fc1.bias, 128, SPK_EMB_DIM);
+        silu_inplace(&mut h);
+        let mut raw = vec![0.0f32; 2 * FILM_TOTAL_DIM];
+        matvec_bias(&mut raw, &spk_w.fc2.weight, &h, &spk_w.fc2.bias, 2 * FILM_TOTAL_DIM, 128);
+        let mut next_g = vec![0.0f32; FILM_TOTAL_DIM];
+        let mut next_b = vec![0.0f32; FILM_TOTAL_DIM];
+        for i in 0..FILM_TOTAL_DIM {
+            let g = 1.0 + FILM_SCALE * tanh_f32(raw[i]);
+            let b = FILM_SCALE * tanh_f32(raw[FILM_TOTAL_DIM + i]);
+            if !g.is_finite() || !b.is_finite() {
+                self.film_active = false;
+                return false;
+            }
+            next_g[i] = g;
+            next_b[i] = b;
+        }
+        self.film_g.copy_from_slice(&next_g);
+        self.film_b.copy_from_slice(&next_b);
+        self.film_active = true;
+        true
+    }
+
+    pub fn clear_speaker_embedding(&mut self) {
+        self.film_active = false;
     }
 
     pub fn process_frame(&mut self, input: &[f32; HOP_LEN], output: &mut [f32; HOP_LEN]) {
@@ -459,6 +530,9 @@ impl NsEngine {
                 self.e3_t[f * CONV_CH + c] = self.e3[c * 8 + f] + self.cemb[f * CONV_CH + c];
             }
         }
+        if self.film_active {
+            apply_film(&mut self.e3_t, &self.film_g[FILM_OFF_ENC_PRE..], &self.film_b[FILM_OFF_ENC_PRE..]);
+        }
         grouped_linear(&mut self.emb_h, &w.enc_emb_gru_in_w, &self.e3_t, 16, 32, 16, true);
         gru_step(
             &self.emb_h,
@@ -475,6 +549,9 @@ impl NsEngine {
         );
         self.enc_gru_h = self.gru_next;
         grouped_linear(&mut self.emb, &w.enc_emb_gru_out_w, &self.enc_gru_h, 16, 16, 32, true);
+        if self.film_active {
+            apply_film(&mut self.emb, &self.film_g[FILM_OFF_ENC_POST..], &self.film_b[FILM_OFF_ENC_POST..]);
+        }
 
         grouped_linear(&mut self.emb_h, &w.erb_dec_gru_in_w, &self.emb, 16, 32, 16, true);
         gru_step(
@@ -506,6 +583,9 @@ impl NsEngine {
         );
         self.erb_gru_h1 = self.gru_next;
         grouped_linear(&mut self.d_emb, &w.erb_dec_gru_out_w, &self.erb_gru_h1, 16, 16, 32, true);
+        if self.film_active {
+            apply_film(&mut self.d_emb, &self.film_g[FILM_OFF_ERB_DEC..], &self.film_b[FILM_OFF_ERB_DEC..]);
+        }
 
         for c in 0..CONV_CH {
             let sw = w.erb_dec_conv3p_w[c];
@@ -663,6 +743,9 @@ impl NsEngine {
         for i in 0..HID_DIM {
             self.fskip[i] += self.df_gru_h1[i];
         }
+        if self.film_active {
+            apply_film(&mut self.fskip, &self.film_g[FILM_OFF_DF_DEC..], &self.film_b[FILM_OFF_DF_DEC..]);
+        }
         grouped_linear(&mut self.fout, &w.df_dec_out_w, &self.fskip, 16, 16, 60, false);
         tanh_inplace(&mut self.fout);
         for f in 0..NB_DF {
@@ -798,6 +881,9 @@ impl NsEngine {
             self.corr_in_dim,
         );
         silu_inplace(&mut self.corr_h);
+        if self.film_active {
+            apply_film(&mut self.corr_h, &self.film_g[FILM_OFF_CORR..], &self.film_b[FILM_OFF_CORR..]);
+        }
         gru_step(
             &self.corr_h,
             &self.corr_gru_h,
@@ -889,6 +975,13 @@ impl NsEngine {
                 self.ola_buf[i] = self.time_out[HOP_LEN + i] * self.window[HOP_LEN + i];
             }
         }
+    }
+}
+
+#[inline]
+fn apply_film(x: &mut [f32], g: &[f32], b: &[f32]) {
+    for i in 0..x.len() {
+        x[i] = x[i] * g[i] + b[i];
     }
 }
 

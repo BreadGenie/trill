@@ -7,7 +7,10 @@ pub const FORMAT_VERSION: u32 = 5;
 pub const FORMAT_VERSION_V6: u32 = 6;
 pub const FLAG_ERB_BOOST: u32 = 1 << 0;
 pub const FLAG_SIGNED_EQ: u32 = 1 << 1;
-pub const KNOWN_V6_FLAGS: u32 = FLAG_ERB_BOOST | FLAG_SIGNED_EQ;
+pub const FLAG_SPEAKER_FILM: u32 = 1 << 2;
+pub const KNOWN_V6_FLAGS: u32 = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM;
+pub const SPK_EMB_DIM: usize = 128;
+pub const FILM_TOTAL_DIM: usize = 1856;
 pub const DTYPE_FP32: u32 = 0;
 pub const DTYPE_FP16: u32 = 1;
 pub const DTYPE_INT8: u32 = 2;
@@ -60,6 +63,11 @@ pub struct SepConvWeights {
     pub bias: Vec<f32>,
 }
 
+pub struct SpeakerFilmWeights {
+    pub fc1: LinearWeights,
+    pub fc2: LinearWeights,
+}
+
 pub struct Weights {
     pub cfg: ModelConfig,
     pub erb_widths: Vec<u32>,
@@ -100,6 +108,7 @@ pub struct Weights {
     pub corr_in: LinearWeights,
     pub corr_gru: GruWeights,
     pub corr_out: LinearWeights,
+    pub spk_film: Option<SpeakerFilmWeights>,
 }
 
 #[inline]
@@ -318,6 +327,12 @@ impl Weights {
             return None;
         }
 
+        let has_speaker_film = (flags & FLAG_SPEAKER_FILM) != 0;
+        let expected_num_tensors = if has_speaker_film {
+            EXPECTED_NUM_TENSORS + 4
+        } else {
+            EXPECTED_NUM_TENSORS
+        };
         if sample_rate != EXPECTED_SR
             || fft_size != EXPECTED_FFT
             || hop_len != EXPECTED_HOP
@@ -328,7 +343,7 @@ impl Weights {
             || emb_hidden != EXPECTED_EMB_HIDDEN
             || df_hidden != EXPECTED_DF_HIDDEN
             || corr_hidden != EXPECTED_CORR_HIDDEN
-            || num_tensors != EXPECTED_NUM_TENSORS
+            || num_tensors != expected_num_tensors
         {
             return None;
         }
@@ -412,6 +427,21 @@ impl Weights {
         let corr_gru = cur.read_gru(DTYPE_FP16, 64, 64)?;
         let corr_out = cur.read_linear(corr_out_dim, 64)?;
 
+        let spk_film = if has_speaker_film {
+            let fc1 = cur.read_linear(128, SPK_EMB_DIM)?;
+            let fc2_w = cur.read_tensor(DTYPE_INT8, 2 * FILM_TOTAL_DIM, 128)?;
+            let fc2_b = cur.read_tensor(DTYPE_FP32, 2 * FILM_TOTAL_DIM, 1)?;
+            Some(SpeakerFilmWeights {
+                fc1,
+                fc2: LinearWeights {
+                    weight: fc2_w,
+                    bias: fc2_b,
+                },
+            })
+        } else {
+            None
+        };
+
         if cur.tensor_count != num_tensors || cur.pos != data.len() - HEADER_SIZE {
             return None;
         }
@@ -456,6 +486,7 @@ impl Weights {
             corr_in,
             corr_gru,
             corr_out,
+            spk_film,
         })
     }
 }

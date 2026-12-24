@@ -30,7 +30,8 @@ SFLT_VERSION = 5
 SFLT_VERSION_V6 = 6
 FLAG_ERB_BOOST = 1 << 0
 FLAG_SIGNED_EQ = 1 << 1
-KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ
+FLAG_SPEAKER_FILM = 1 << 2
+KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM
 HEADER_SIZE = 64
 ALIGN_BYTES = 16
 
@@ -147,15 +148,23 @@ def _tensor_rows_cols(shape: Tuple[int, ...]) -> Tuple[int, int]:
 
 
 def _tensor_specs_for_flags(flags: int) -> List[Tuple[str, Tuple[int, ...], int]]:
-    if (flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)) == 0:
-        return TENSOR_SPECS
     specs = list(TENSOR_SPECS)
-    if (flags & FLAG_SIGNED_EQ) != 0:
-        corr_in = 512 + 4 * NB_ERB
-        specs[-8] = ("corr.in.w", (64, corr_in), DTYPE_FP16)
-    corr_out = 3 * NB_ERB + 2 * NB_DF
-    specs[-2] = ("corr.out.w", (corr_out, 64), DTYPE_FP16)
-    specs[-1] = ("corr.out.b", (corr_out,), DTYPE_FP32)
+    if (flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)) != 0:
+        if (flags & FLAG_SIGNED_EQ) != 0:
+            corr_in = 512 + 4 * NB_ERB
+            specs[-8] = ("corr.in.w", (64, corr_in), DTYPE_FP16)
+        corr_out = 3 * NB_ERB + 2 * NB_DF
+        specs[-2] = ("corr.out.w", (corr_out, 64), DTYPE_FP16)
+        specs[-1] = ("corr.out.b", (corr_out,), DTYPE_FP32)
+    if (flags & FLAG_SPEAKER_FILM) != 0:
+        specs.extend(
+            [
+                ("spk.film.w1", (128, 128), DTYPE_FP16),
+                ("spk.film.b1", (128,), DTYPE_FP32),
+                ("spk.film.w2", (3712, 128), DTYPE_INT8),
+                ("spk.film.b2", (3712,), DTYPE_FP32),
+            ]
+        )
     return specs
 
 
@@ -185,11 +194,13 @@ def load_v5_checkpoint(df3_zip: Path, ckpt_path: Path) -> SuiteFilterV5:
     if max_eq_db is None and "correction.corr_in.weight" in sd:
         in_dim = int(sd["correction.corr_in.weight"].shape[1])
         max_eq_db = 12.0 if in_dim == (512 + 4 * NB_ERB) else 0.0
+    speaker_film = "spk_film.fc1.weight" in sd
     model = SuiteFilterV5.from_df3_zip(
         df3_zip,
         freeze_backbone=False,
         enable_erb_boost=erb_boost,
         max_eq_db=max_eq_db,
+        enable_speaker_film=speaker_film,
     )
     model.load_state_dict(sd, strict=True)
     model.eval()
@@ -204,12 +215,13 @@ def export_sflt_v5(
     params = extract_fused_params(model)
     widths = erb_widths(SAMPLE_RATE, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS).astype(np.uint32)
     norm_alpha = float(calc_norm_alpha(SAMPLE_RATE, HOP_SIZE, NORM_TAU))
+    flags = 0
     if model.signed_eq_enabled:
-        flags = FLAG_SIGNED_EQ
+        flags |= FLAG_SIGNED_EQ
     elif model.erb_boost_enabled:
-        flags = FLAG_ERB_BOOST
-    else:
-        flags = 0
+        flags |= FLAG_ERB_BOOST
+    if model.speaker_film_enabled:
+        flags |= FLAG_SPEAKER_FILM
     version = SFLT_VERSION_V6 if flags != 0 else SFLT_VERSION
     specs = _tensor_specs_for_flags(flags)
 
@@ -415,6 +427,7 @@ def export_golden_vectors(
     out_path: Path,
     num_frames: int = 48,
     offset_sec: float = 1.0,
+    spk_emb: np.ndarray | None = None,
 ) -> Dict[str, object]:
     audio, sr = sf.read(str(wav_path), dtype="float32")
     if audio.ndim > 1:
@@ -428,22 +441,27 @@ def export_golden_vectors(
     inp = audio[start : start + n_pcm].astype(np.float32, copy=True)
 
     engine = load_exported_streaming(bin_path)
+    if spk_emb is not None:
+        engine.set_speaker_embedding(spk_emb)
     out = np.zeros_like(inp)
     for t in range(num_frames):
         s = t * HOP_SIZE
         out[s : s + HOP_SIZE] = engine.process_frame(inp[s : s + HOP_SIZE])
 
-    header = struct.pack("<4sIIIII", MAGIC_ERGV, ERGV_VERSION, num_frames, HOP_SIZE, SAMPLE_RATE, 0)
+    flags = 1 if spk_emb is not None else 0
+    header = struct.pack("<4sIIIII", MAGIC_ERGV, ERGV_VERSION, num_frames, HOP_SIZE, SAMPLE_RATE, flags)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(header + inp.astype("<f4").tobytes() + out.astype("<f4").tobytes())
+    extra = spk_emb.astype("<f4").tobytes() if spk_emb is not None else b""
+    out_path.write_bytes(header + extra + inp.astype("<f4").tobytes() + out.astype("<f4").tobytes())
     return {
         "path": str(out_path),
         "num_frames": num_frames,
         "hop_len": HOP_SIZE,
         "sample_rate": SAMPLE_RATE,
+        "has_spk_emb": spk_emb is not None,
         "input_rms": float(np.sqrt(np.mean(inp * inp))),
         "output_rms": float(np.sqrt(np.mean(out * out))),
-        "bytes": len(header) + inp.nbytes + out.nbytes,
+        "bytes": len(header) + len(extra) + inp.nbytes + out.nbytes,
     }
 
 
