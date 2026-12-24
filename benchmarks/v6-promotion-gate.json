@@ -1,5 +1,5 @@
 {
-  "verdict": "NO-GO for default promotion; keep trill_v5.sflt as production default and v6_m2/v6_m3 as experimental opt-in",
+  "verdict": "GO for experimental replacement of v6.0 M2/M3 with v6.1 (M2.3b/M3.1); KEEP trill_v5.sflt as production default until VBD40 and demo dog/vacuum close",
   "environment": {
     "os": "Linux-7.3.0-21-1-ARCH-aarch64-with-glibc2.43",
     "arch": "aarch64",
@@ -19,8 +19,8 @@
     "trill_scalar.wasm": "5d7857e62e39cd800c46bf54a16d5c5ca0afc46c1776e62bb15e199bde2d46af",
     "trill_v5.sflt": "57fe2231de07c9ee8982a70a1c46f326a4022140a281051b6ebc7590b6a088d5",
     "trill_v6_m1.sflt": "289a1f07cec86adf5dc363cb0018c7951f2cc86668e809deecf9adbf3c02c48e",
-    "trill_v6_m2.sflt": "3c6e0e6788fbee32285bd6e081227d52ea5e163a06f8d08d6948e17568b66ede",
-    "trill_v6_m3.sflt": "137ff1cec10677d54f3566926fa48e7fc75f8d8b8c8c49db68aff6937c9a5774"
+    "trill_v6_m2.sflt": "168a76d0d18f32f206aef033e885316a12c00b9f55d295f7671e55951ba63142",
+    "trill_v6_m3.sflt": "57b20a629d3448fcc32217db82d87cf5adec6a10d9ce99954d6ea033c21409f8"
   },
   "wasm_bench": {
     "trill_v5": {
@@ -1340,6 +1340,976 @@
         "bak": 4.0764,
         "ovrl": 3.0967,
         "peak": 0.3536
+      }
+    }
+  },
+  "v61_streaming_wasm": {
+    "vbd40": {
+      "trill_v61_m2": {
+        "num_clips": 40,
+        "total_duration_sec": 95.95175,
+        "total_elapsed_sec": 10.13814953099245,
+        "rtf": 0.10565882884879588,
+        "mean_clip_rtf": 0.10716809226897295,
+        "lag_ms": 0.0,
+        "dnsmos_sig": 3.4194256269169445,
+        "dnsmos_bak": 4.015266938026037,
+        "dnsmos_ovrl": 3.1316079702469564,
+        "wb_pesq": 2.9873317182064056,
+        "stoi": 0.9431754449678117,
+        "si_sdr_48k": 18.710516552967913,
+        "si_sdr_16k": 18.75208754059956
+      },
+      "trill_v61_m3": {
+        "num_clips": 40,
+        "total_duration_sec": 95.95175,
+        "total_elapsed_sec": 6.287560362005024,
+        "rtf": 0.0655283552619418,
+        "mean_clip_rtf": 0.06712462541529363,
+        "lag_ms": 0.0,
+        "dnsmos_sig": 3.4197237319297913,
+        "dnsmos_bak": 4.0153350104286405,
+        "dnsmos_ovrl": 3.13188214226205,
+        "wb_pesq": 2.988229039311409,
+        "stoi": 0.9432298112177424,
+        "si_sdr_48k": 18.73077904207135,
+        "si_sdr_16k": 18.772436852969523
+      }
+    },
+    "batch_stats": {
+      "trill_v5": {
+        "clips": 284,
+        "total_frames": 72861,
+        "ms_per_frame": 0.2157,
+        "rtf": 0.0216,
+        "non_finite_clips": 0
+      },
+      "trill_v61_m2": {
+        "clips": 284,
+        "total_frames": 72861,
+        "ms_per_frame": 0.2025,
+        "rtf": 0.0203,
+        "non_finite_clips": 0
+      },
+      "trill_v61_m3": {
+        "clips": 284,
+        "total_frames": 72861,
+        "ms_per_frame": 0.3498,
+        "rtf": 0.035,
+        "non_finite_clips": 0
+      }
+    },
+    "conditions": {
+      "clean_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.4939,
+            "dnsmos_bak": 4.0461,
+            "dnsmos_ovrl": 3.213,
+            "wb_pesq": 4.473,
+            "stoi": 0.9913,
+            "si_sdr_48k": 36.8947,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 2.5219,
+            "lsd_8_20k": 2.5981,
+            "err_lt3500_db": -0.219,
+            "err_4_8k_db": -0.2071,
+            "err_8_16k_db": -0.1581,
+            "err_16_20k_db": -0.3281,
+            "max_peak": 0.4953,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.5011,
+            "dnsmos_bak": 4.0458,
+            "dnsmos_ovrl": 3.2183,
+            "wb_pesq": 4.5887,
+            "stoi": 0.9985,
+            "si_sdr_48k": 36.9526,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 0.7183,
+            "lsd_8_20k": 0.4774,
+            "err_lt3500_db": -0.0369,
+            "err_4_8k_db": -0.0132,
+            "err_8_16k_db": -0.0266,
+            "err_16_20k_db": -0.1481,
+            "max_peak": 0.503,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.5011,
+            "dnsmos_bak": 4.0457,
+            "dnsmos_ovrl": 3.2182,
+            "wb_pesq": 4.583,
+            "stoi": 0.9984,
+            "si_sdr_48k": 36.9046,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 0.7936,
+            "lsd_8_20k": 0.5421,
+            "err_lt3500_db": -0.0366,
+            "err_4_8k_db": -0.0105,
+            "err_8_16k_db": -0.025,
+            "err_16_20k_db": -0.1468,
+            "max_peak": 0.589,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": 0.0052,
+            "median": 0.0103,
+            "p10": -0.0422,
+            "p90": 0.0486,
+            "win_pct": 62.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": 0.11,
+            "median": 0.0542,
+            "p10": -0.0164,
+            "p90": 0.2815,
+            "win_pct": 82.5
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": 0.0072,
+            "median": 0.002,
+            "p10": -0.0005,
+            "p90": 0.0211,
+            "win_pct": 75.0
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": 0.0099,
+            "median": 0.1391,
+            "p10": -6.0655,
+            "p90": 4.8263,
+            "win_pct": 55.0
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -1.7284,
+            "median": -1.3547,
+            "p10": -3.6277,
+            "p90": 0.0667,
+            "win_pct": 87.5
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3500.0,
+          "mean": 64.37,
+          "min": 39.75,
+          "p10": 57.44
+        }
+      },
+      "g711_8k_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.4022,
+            "dnsmos_bak": 4.1245,
+            "dnsmos_ovrl": 3.1731,
+            "wb_pesq": 2.9256,
+            "stoi": 0.9473,
+            "si_sdr_48k": 17.0999,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 42.5197,
+            "lsd_8_20k": 42.8069,
+            "err_lt3500_db": -1.3721,
+            "err_4_8k_db": -25.36,
+            "err_8_16k_db": -54.836,
+            "err_16_20k_db": -48.6096,
+            "max_peak": 0.5172,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.4841,
+            "dnsmos_bak": 4.0476,
+            "dnsmos_ovrl": 3.2014,
+            "wb_pesq": 3.6122,
+            "stoi": 0.9917,
+            "si_sdr_48k": 22.287,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 37.5346,
+            "lsd_8_20k": 37.217,
+            "err_lt3500_db": 0.0426,
+            "err_4_8k_db": -22.2578,
+            "err_8_16k_db": -49.5528,
+            "err_16_20k_db": -42.1654,
+            "max_peak": 0.5785,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.4619,
+            "dnsmos_bak": 4.0371,
+            "dnsmos_ovrl": 3.1771,
+            "wb_pesq": 2.393,
+            "stoi": 0.9796,
+            "si_sdr_48k": 21.0146,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 18.7564,
+            "lsd_8_20k": 21.6947,
+            "err_lt3500_db": 0.0317,
+            "err_4_8k_db": -3.6464,
+            "err_8_16k_db": -4.4762,
+            "err_16_20k_db": -14.4751,
+            "max_peak": 0.578,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": 0.004,
+            "median": -0.0052,
+            "p10": -0.1361,
+            "p90": 0.1796,
+            "win_pct": 47.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": -0.5326,
+            "median": -0.5838,
+            "p10": -1.3008,
+            "p90": 0.2931,
+            "win_pct": 12.5
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": 0.0323,
+            "median": 0.0185,
+            "p10": -0.0,
+            "p90": 0.0786,
+            "win_pct": 90.0
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": 3.9146,
+            "median": 3.2529,
+            "p10": -0.4597,
+            "p90": 10.4481,
+            "win_pct": 77.5
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -23.7633,
+            "median": -23.9958,
+            "p10": -27.2093,
+            "p90": -19.3691,
+            "win_pct": 100.0
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3200.0,
+          "mean": 42.39,
+          "min": 35.57,
+          "p10": 38.26
+        }
+      },
+      "opus_16k_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.4433,
+            "dnsmos_bak": 4.1111,
+            "dnsmos_ovrl": 3.2039,
+            "wb_pesq": 3.516,
+            "stoi": 0.9646,
+            "si_sdr_48k": 16.7056,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 33.017,
+            "lsd_8_20k": 39.5977,
+            "err_lt3500_db": -0.8149,
+            "err_4_8k_db": -2.6477,
+            "err_8_16k_db": -23.4493,
+            "err_16_20k_db": -50.3,
+            "max_peak": 0.555,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.4504,
+            "dnsmos_bak": 4.0399,
+            "dnsmos_ovrl": 3.1671,
+            "wb_pesq": 4.1557,
+            "stoi": 0.9835,
+            "si_sdr_48k": 17.8208,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 28.2457,
+            "lsd_8_20k": 34.3496,
+            "err_lt3500_db": -0.1677,
+            "err_4_8k_db": -1.9494,
+            "err_8_16k_db": -22.3694,
+            "err_16_20k_db": -44.067,
+            "max_peak": 0.576,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.4369,
+            "dnsmos_bak": 4.0378,
+            "dnsmos_ovrl": 3.1544,
+            "wb_pesq": 3.5894,
+            "stoi": 0.9775,
+            "si_sdr_48k": 17.6297,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 19.7376,
+            "lsd_8_20k": 24.5756,
+            "err_lt3500_db": -0.176,
+            "err_4_8k_db": -1.2164,
+            "err_8_16k_db": -10.0291,
+            "err_16_20k_db": -19.2292,
+            "max_peak": 0.5744,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": -0.0495,
+            "median": -0.0582,
+            "p10": -0.1467,
+            "p90": 0.0364,
+            "win_pct": 22.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": 0.0733,
+            "median": 0.0499,
+            "p10": -0.681,
+            "p90": 0.7978,
+            "win_pct": 55.0
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": 0.0129,
+            "median": 0.0118,
+            "p10": -0.0046,
+            "p90": 0.0291,
+            "win_pct": 80.0
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": 0.9241,
+            "median": 0.2968,
+            "p10": -0.3039,
+            "p90": 2.3832,
+            "win_pct": 75.0
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -13.2794,
+            "median": -13.4465,
+            "p10": -16.7442,
+            "p90": -9.9839,
+            "win_pct": 100.0
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3500.0,
+          "mean": 46.89,
+          "min": 32.08,
+          "p10": 42.35
+        }
+      },
+      "clip_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.5077,
+            "dnsmos_bak": 4.0594,
+            "dnsmos_ovrl": 3.2272,
+            "wb_pesq": 3.0498,
+            "stoi": 0.9417,
+            "si_sdr_48k": 11.7194,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 6.4362,
+            "lsd_8_20k": 5.9891,
+            "err_lt3500_db": -3.5242,
+            "err_4_8k_db": -2.0978,
+            "err_8_16k_db": -1.9976,
+            "err_16_20k_db": -2.2517,
+            "max_peak": 0.2161,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.5229,
+            "dnsmos_bak": 4.057,
+            "dnsmos_ovrl": 3.2384,
+            "wb_pesq": 3.2542,
+            "stoi": 0.9567,
+            "si_sdr_48k": 11.9171,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 4.9403,
+            "lsd_8_20k": 4.5281,
+            "err_lt3500_db": -3.4573,
+            "err_4_8k_db": -2.1964,
+            "err_8_16k_db": -2.1028,
+            "err_16_20k_db": -2.659,
+            "max_peak": 0.2287,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.5049,
+            "dnsmos_bak": 4.0541,
+            "dnsmos_ovrl": 3.2229,
+            "wb_pesq": 3.5438,
+            "stoi": 0.9691,
+            "si_sdr_48k": 14.9781,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 5.7177,
+            "lsd_8_20k": 5.6489,
+            "err_lt3500_db": -2.5251,
+            "err_4_8k_db": -2.2215,
+            "err_8_16k_db": -2.3634,
+            "err_16_20k_db": -3.1549,
+            "max_peak": 0.3298,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": -0.0043,
+            "median": 0.011,
+            "p10": -0.1041,
+            "p90": 0.0749,
+            "win_pct": 57.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": 0.494,
+            "median": 0.4742,
+            "p10": 0.2623,
+            "p90": 0.7899,
+            "win_pct": 97.5
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": 0.0274,
+            "median": 0.0206,
+            "p10": 0.0045,
+            "p90": 0.053,
+            "win_pct": 95.0
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": 3.2587,
+            "median": 3.1933,
+            "p10": 2.2624,
+            "p90": 4.6496,
+            "win_pct": 100.0
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -0.7186,
+            "median": -0.6229,
+            "p10": -2.5941,
+            "p90": 1.1965,
+            "win_pct": 62.5
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3500.0,
+          "mean": 15.23,
+          "min": 10.91,
+          "p10": 12.27
+        }
+      },
+      "comb_g711_clip_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.338,
+            "dnsmos_bak": 4.1357,
+            "dnsmos_ovrl": 3.1087,
+            "wb_pesq": 1.7951,
+            "stoi": 0.8576,
+            "si_sdr_48k": 9.6965,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 35.9661,
+            "lsd_8_20k": 38.1111,
+            "err_lt3500_db": -4.6104,
+            "err_4_8k_db": -18.9742,
+            "err_8_16k_db": -33.3294,
+            "err_16_20k_db": -37.2973,
+            "max_peak": 0.2301,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.5129,
+            "dnsmos_bak": 4.0676,
+            "dnsmos_ovrl": 3.2308,
+            "wb_pesq": 2.5581,
+            "stoi": 0.9374,
+            "si_sdr_48k": 10.5499,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 29.6727,
+            "lsd_8_20k": 30.7236,
+            "err_lt3500_db": -4.1273,
+            "err_4_8k_db": -19.0623,
+            "err_8_16k_db": -29.3362,
+            "err_16_20k_db": -30.7301,
+            "max_peak": 0.2386,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.4595,
+            "dnsmos_bak": 4.0502,
+            "dnsmos_ovrl": 3.1791,
+            "wb_pesq": 1.9918,
+            "stoi": 0.9425,
+            "si_sdr_48k": 12.8305,
+            "lag_ms": 0.0,
+            "lsd_4_16k": 20.1225,
+            "lsd_8_20k": 22.6615,
+            "err_lt3500_db": -3.0414,
+            "err_4_8k_db": -5.0872,
+            "err_8_16k_db": -4.5085,
+            "err_16_20k_db": -16.1853,
+            "max_peak": 0.3767,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": 0.0704,
+            "median": 0.0613,
+            "p10": -0.1,
+            "p90": 0.2303,
+            "win_pct": 67.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": 0.1967,
+            "median": 0.1849,
+            "p10": -0.2177,
+            "p90": 0.5502,
+            "win_pct": 72.5
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": 0.0849,
+            "median": 0.0737,
+            "p10": 0.0237,
+            "p90": 0.1418,
+            "win_pct": 100.0
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": 3.134,
+            "median": 3.2167,
+            "p10": 2.4108,
+            "p90": 3.979,
+            "win_pct": 100.0
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -15.8435,
+            "median": -16.2377,
+            "p10": -18.0389,
+            "p90": -12.7567,
+            "win_pct": 100.0
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3500.0,
+          "mean": 14.3,
+          "min": 7.32,
+          "p10": 11.46
+        }
+      },
+      "muffled_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.4407,
+            "dnsmos_bak": 4.1111,
+            "dnsmos_ovrl": 3.2025,
+            "wb_pesq": 3.7656,
+            "stoi": 0.9773,
+            "si_sdr_48k": 18.1737,
+            "lag_ms": 0.0901,
+            "lsd_4_16k": 29.0048,
+            "lsd_8_20k": 34.8107,
+            "err_lt3500_db": -1.0333,
+            "err_4_8k_db": -12.6012,
+            "err_8_16k_db": -28.1672,
+            "err_16_20k_db": -44.804,
+            "max_peak": 0.4995,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.4822,
+            "dnsmos_bak": 4.041,
+            "dnsmos_ovrl": 3.1953,
+            "wb_pesq": 4.5196,
+            "stoi": 0.9989,
+            "si_sdr_48k": 21.522,
+            "lag_ms": 0.0849,
+            "lsd_4_16k": 21.9756,
+            "lsd_8_20k": 27.6286,
+            "err_lt3500_db": -0.0013,
+            "err_4_8k_db": -9.3431,
+            "err_8_16k_db": -23.1057,
+            "err_16_20k_db": -38.0392,
+            "max_peak": 0.5281,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.4516,
+            "dnsmos_bak": 4.0299,
+            "dnsmos_ovrl": 3.1638,
+            "wb_pesq": 3.8859,
+            "stoi": 0.9882,
+            "si_sdr_48k": 21.179,
+            "lag_ms": 0.0849,
+            "lsd_4_16k": 20.2581,
+            "lsd_8_20k": 24.7938,
+            "err_lt3500_db": -0.0175,
+            "err_4_8k_db": -10.1991,
+            "err_8_16k_db": -21.351,
+            "err_16_20k_db": -25.8232,
+            "max_peak": 0.5294,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": -0.0387,
+            "median": -0.0476,
+            "p10": -0.1525,
+            "p90": 0.0839,
+            "win_pct": 27.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": 0.1202,
+            "median": 0.1279,
+            "p10": -0.3842,
+            "p90": 0.7141,
+            "win_pct": 62.5
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": 0.0109,
+            "median": 0.0155,
+            "p10": -0.014,
+            "p90": 0.0271,
+            "win_pct": 82.5
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": 3.0054,
+            "median": 1.4778,
+            "p10": 0.584,
+            "p90": 8.1231,
+            "win_pct": 100.0
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -8.7467,
+            "median": -8.4962,
+            "p10": -11.8628,
+            "p90": -6.3263,
+            "win_pct": 100.0
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3500.0,
+          "mean": 43.29,
+          "min": 26.52,
+          "p10": 32.4
+        }
+      },
+      "reverb_40": {
+        "summary": {
+          "trill_v5": {
+            "n": 40,
+            "dnsmos_sig": 3.1214,
+            "dnsmos_bak": 3.8831,
+            "dnsmos_ovrl": 2.7857,
+            "wb_pesq": 1.5316,
+            "stoi": 0.8242,
+            "si_sdr_48k": -0.0591,
+            "lag_ms": 0.001,
+            "lsd_4_16k": 7.6416,
+            "lsd_8_20k": 5.7103,
+            "err_lt3500_db": 0.4921,
+            "err_4_8k_db": -0.1247,
+            "err_8_16k_db": -1.3694,
+            "err_16_20k_db": -1.3577,
+            "max_peak": 0.7664,
+            "clipped_clips": 0
+          },
+          "trill_v61_m2": {
+            "n": 40,
+            "dnsmos_sig": 3.1493,
+            "dnsmos_bak": 3.8626,
+            "dnsmos_ovrl": 2.8142,
+            "wb_pesq": 1.5051,
+            "stoi": 0.8173,
+            "si_sdr_48k": -0.5172,
+            "lag_ms": 0.001,
+            "lsd_4_16k": 7.0288,
+            "lsd_8_20k": 4.6684,
+            "err_lt3500_db": 2.8536,
+            "err_4_8k_db": 1.8181,
+            "err_8_16k_db": 0.0285,
+            "err_16_20k_db": -0.7769,
+            "max_peak": 0.9229,
+            "clipped_clips": 0
+          },
+          "trill_v61_m3": {
+            "n": 40,
+            "dnsmos_sig": 3.1492,
+            "dnsmos_bak": 3.8631,
+            "dnsmos_ovrl": 2.8144,
+            "wb_pesq": 1.5056,
+            "stoi": 0.8173,
+            "si_sdr_48k": -0.5178,
+            "lag_ms": 0.001,
+            "lsd_4_16k": 7.0493,
+            "lsd_8_20k": 4.6924,
+            "err_lt3500_db": 2.8527,
+            "err_4_8k_db": 1.8178,
+            "err_8_16k_db": 0.0284,
+            "err_16_20k_db": -0.775,
+            "max_peak": 0.9228,
+            "clipped_clips": 0
+          }
+        },
+        "v61_m3_vs_v5_paired": {
+          "dnsmos_ovrl": {
+            "lower_is_better": false,
+            "mean": 0.0287,
+            "median": 0.0253,
+            "p10": -0.1092,
+            "p90": 0.1792,
+            "win_pct": 67.5
+          },
+          "wb_pesq": {
+            "lower_is_better": false,
+            "mean": -0.0261,
+            "median": -0.0384,
+            "p10": -0.1525,
+            "p90": 0.0654,
+            "win_pct": 32.5
+          },
+          "stoi": {
+            "lower_is_better": false,
+            "mean": -0.0069,
+            "median": -0.0107,
+            "p10": -0.0239,
+            "p90": 0.0211,
+            "win_pct": 20.0
+          },
+          "si_sdr_48k": {
+            "lower_is_better": false,
+            "mean": -0.4587,
+            "median": -0.4376,
+            "p10": -0.9456,
+            "p90": -0.0092,
+            "win_pct": 10.0
+          },
+          "lsd_4_16k": {
+            "lower_is_better": true,
+            "mean": -0.5923,
+            "median": -0.3238,
+            "p10": -1.8069,
+            "p90": 0.1616,
+            "win_pct": 75.0
+          }
+        },
+        "m31_vs_m23_preserved_snr_db": {
+          "cutoff_hz": 3500.0,
+          "mean": 57.01,
+          "min": 36.42,
+          "p10": 46.68
+        }
+      }
+    },
+    "demo_4": {
+      "cafe": {
+        "trill_v5": {
+          "sig": 3.3022,
+          "bak": 4.0665,
+          "ovrl": 3.0223,
+          "peak": 0.2439
+        },
+        "trill_v61_m2": {
+          "sig": 3.3426,
+          "bak": 4.0971,
+          "ovrl": 3.0842,
+          "peak": 0.3246
+        },
+        "trill_v61_m3": {
+          "sig": 3.3433,
+          "bak": 4.097,
+          "ovrl": 3.0851,
+          "peak": 0.3243
+        }
+      },
+      "dog": {
+        "trill_v5": {
+          "sig": 3.5759,
+          "bak": 4.0914,
+          "ovrl": 3.2943,
+          "peak": 0.5132
+        },
+        "trill_v61_m2": {
+          "sig": 3.3606,
+          "bak": 3.7934,
+          "ovrl": 2.9816,
+          "peak": 0.5159
+        },
+        "trill_v61_m3": {
+          "sig": 3.3605,
+          "bak": 3.7933,
+          "ovrl": 2.9814,
+          "peak": 0.5157
+        }
+      },
+      "keyboard": {
+        "trill_v5": {
+          "sig": 3.2944,
+          "bak": 4.1015,
+          "ovrl": 3.0446,
+          "peak": 0.2579
+        },
+        "trill_v61_m2": {
+          "sig": 3.294,
+          "bak": 4.1016,
+          "ovrl": 3.0466,
+          "peak": 0.258
+        },
+        "trill_v61_m3": {
+          "sig": 3.294,
+          "bak": 4.1016,
+          "ovrl": 3.0465,
+          "peak": 0.258
+        }
+      },
+      "vacuum": {
+        "trill_v5": {
+          "sig": 3.4808,
+          "bak": 4.1213,
+          "ovrl": 3.2165,
+          "peak": 0.3319
+        },
+        "trill_v61_m2": {
+          "sig": 3.3069,
+          "bak": 4.0619,
+          "ovrl": 3.0287,
+          "peak": 0.3373
+        },
+        "trill_v61_m3": {
+          "sig": 3.3069,
+          "bak": 4.0619,
+          "ovrl": 3.0287,
+          "peak": 0.3373
+        }
+      }
+    },
+    "colab_export_quant_unseen": {
+      "m23_val_test_export_quant": {
+        "vbd40_sisdr": 18.713,
+        "clean40_sisdr": 36.375,
+        "clean40_hf_db": -0.023,
+        "g711_sisdr_vs_clean": 20.53,
+        "g711_sisdr_vs_g711": 33.369,
+        "muff_sisdr": 7.924,
+        "muff_4_8k_db": -4.626,
+        "rev_sisdr": 8.97,
+        "tse_0db_mean": 4.517,
+        "tse_0db_p10": -0.529,
+        "flip_cos": 0.544,
+        "solo_mean": 23.301,
+        "solo_p10": 12.491,
+        "absent_mean": 18.238,
+        "absent_p10": 0.773
+      },
+      "m31_eval_export_quant": {
+        "g711_8k": {
+          "sisdr": 16.82,
+          "vs_m23_snr": 22.4,
+          "lsd_4_16k": 19.11,
+          "err_4_8k": -1.02,
+          "err_4_8k_p90": 3.38,
+          "err_8_16k": -2.67,
+          "err_16_20k": -6.35,
+          "p_full": 0.307,
+          "p257_err_4_8k": 1.55
+        },
+        "opus_16k": {
+          "sisdr": 14.71,
+          "vs_m23_snr": 25.31,
+          "lsd_4_16k": 17.23,
+          "err_4_8k": 2.38,
+          "err_4_8k_p90": 4.45,
+          "err_8_16k": -1.76,
+          "err_16_20k": -6.65,
+          "p_full": 0.475,
+          "p257_err_4_8k": 4.21
+        },
+        "clip": {
+          "sisdr": 12.41,
+          "vs_m23_snr": 18.07,
+          "lsd_4_16k": 6.77,
+          "err_4_8k": -1.31,
+          "err_4_8k_p90": -0.27,
+          "err_8_16k": -0.84,
+          "err_16_20k": -2.38,
+          "p_full": 0.986,
+          "p257_err_4_8k": -1.43
+        },
+        "comb8k_clip": {
+          "sisdr": 11.25,
+          "vs_m23_snr": 15.98,
+          "lsd_4_16k": 20.31,
+          "err_4_8k": -1.68,
+          "err_4_8k_p90": 4.46,
+          "err_8_16k": -1.82,
+          "err_16_20k": -7.12,
+          "p_full": 0.344,
+          "p257_err_4_8k": 1.6
+        },
+        "muffled": {
+          "sisdr": 8.25,
+          "vs_m23_snr": 42.58,
+          "lsd_4_16k": 18.39,
+          "err_4_8k": -5.87,
+          "err_4_8k_p90": -4.12,
+          "err_8_16k": -15.41,
+          "err_16_20k": -18.4,
+          "p_full": 0.903,
+          "p257_err_4_8k": -4.64
+        },
+        "clean": {
+          "sisdr": 28.46,
+          "vs_m23_snr": 58.66,
+          "lsd_4_16k": 0.95,
+          "err_4_8k": 0.04,
+          "err_4_8k_p90": 0.12,
+          "err_8_16k": 0.01,
+          "err_16_20k": 0.02,
+          "p_full": 0.986,
+          "p257_err_4_8k": 0.05
+        }
       }
     }
   }
