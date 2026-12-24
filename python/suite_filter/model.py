@@ -36,6 +36,8 @@ class LearnedCorrectionNet(nn.Module):
         hidden_dim: int = 64,
         max_atten: float = 0.75,
         max_recover: float = 0.20,
+        max_boost: float = 0.0,
+        max_eq_db: float = 0.0,
         max_cplx_scale: float = 0.15,
         init_bias_gate: float = -7.0,
     ):
@@ -46,10 +48,16 @@ class LearnedCorrectionNet(nn.Module):
         self.freq_bins = freq_bins
         self.max_atten = max_atten
         self.max_recover = max_recover
+        self.max_boost = max_boost
+        self.max_eq_db = float(max_eq_db)
         self.max_cplx_scale = max_cplx_scale
+        self.signed_eq = self.max_eq_db > 0.0
+        self.erb_gate_count = 3 if (self.signed_eq or max_boost > 0.0) else 2
+        self.mic_tilt_alpha = 0.04
+        self.eq_smooth_alpha = 0.85
 
-        in_dim = emb_dim + 3 * nb_erb
-        out_dim = 2 * nb_erb + 2 * nb_df
+        in_dim = emb_dim + (4 if self.signed_eq else 3) * nb_erb
+        out_dim = self.erb_gate_count * nb_erb + 2 * nb_df
         self.corr_in = nn.Linear(in_dim, hidden_dim)
         self.corr_act = nn.SiLU()
         self.corr_gru = nn.GRU(hidden_dim, hidden_dim, batch_first=True)
@@ -61,8 +69,15 @@ class LearnedCorrectionNet(nn.Module):
     def _init_identity(self, init_bias_gate: float) -> None:
         with torch.no_grad():
             self.corr_out.weight.zero_()
-            self.corr_out.bias[: 2 * self.nb_erb].fill_(init_bias_gate)
-            self.corr_out.bias[2 * self.nb_erb :].zero_()
+            if self.signed_eq:
+                # Use -3.5 for atten/recover (30x stronger grad than -7.0) and exact 0.0 for signed tanh EQ.
+                self.corr_out.bias[: 2 * self.nb_erb].fill_(-3.5)
+                self.corr_out.bias[2 * self.nb_erb : 3 * self.nb_erb].zero_()
+                self.corr_out.bias[3 * self.nb_erb :].zero_()
+            else:
+                gate_end = self.erb_gate_count * self.nb_erb
+                self.corr_out.bias[:gate_end].fill_(init_bias_gate)
+                self.corr_out.bias[gate_end:].zero_()
 
     def compute_band_features(
         self,
@@ -71,7 +86,7 @@ class LearnedCorrectionNet(nn.Module):
         spec_r: Tensor,
         erb_fb: Tensor,
         eps: float = 1e-12,
-    ) -> Tensor:
+    ) -> Tuple[Tensor, Tensor]:
         fb = erb_fb.to(device=spec_x.device, dtype=torch.float32)
         px = spec_x.real * spec_x.real + spec_x.imag * spec_x.imag
         py = spec_y.real * spec_y.real + spec_y.imag * spec_y.imag
@@ -86,7 +101,40 @@ class LearnedCorrectionNet(nn.Module):
         f_r = torch.log((er + eps_t) / (ex + eps_t)).clamp(-6.0, 2.0)
         log_ex = torch.log(ex + eps_t)
         f_tilt = (log_ex - log_ex.mean(dim=-1, keepdim=True)).clamp(-6.0, 6.0)
-        return torch.cat([f_y, f_r, f_tilt], dim=-1)
+        speech_keep = (ey / (ex + eps_t)).clamp(0.0, 1.0)
+        if not self.signed_eq:
+            return torch.cat([f_y, f_r, f_tilt], dim=-1), speech_keep
+
+        # Slow causal speech-weighted running spectral tilt of denoised speech (estimates persistent mic coloration).
+        log_ey = torch.log(ey + eps_t)
+        tilt_y = (log_ey - log_ey.mean(dim=-1, keepdim=True)).clamp(-6.0, 6.0)
+        ey_mean = ey.mean(dim=-1, keepdim=True)
+        ex_mean = ex.mean(dim=-1, keepdim=True)
+        frame_keep = (ey_mean / (ex_mean + 1e-12)).clamp(0.0, 1.0)
+        frame_db = 10.0 * torch.log10(ey_mean + 1e-12)
+        energy_gate = torch.sigmoid((frame_db + 55.0) * 0.2)
+        lr_t = self.mic_tilt_alpha * frame_keep * energy_gate  # (B, T, 1)
+
+        b_sz, t_len, _ = tilt_y.shape
+        state = torch.zeros(b_sz, self.nb_erb, device=tilt_y.device, dtype=torch.float32)
+        mic_tilts = []
+        for t in range(t_len):
+            a_t = lr_t[:, t, :]
+            state = (1.0 - a_t) * state + a_t * tilt_y[:, t, :]
+            mic_tilts.append(state)
+        f_mic_tilt = torch.stack(mic_tilts, dim=1)
+        return torch.cat([f_y, f_r, f_tilt, f_mic_tilt], dim=-1), speech_keep
+
+    def _smooth_eq_db(self, eq_db: Tensor) -> Tensor:
+        alpha = self.eq_smooth_alpha
+        one_minus = 1.0 - alpha
+        b_sz, t_len, _ = eq_db.shape
+        state = torch.zeros(b_sz, self.nb_erb, device=eq_db.device, dtype=eq_db.dtype)
+        outs = []
+        for t in range(t_len):
+            state = alpha * state + one_minus * eq_db[:, t, :]
+            outs.append(state)
+        return torch.stack(outs, dim=1)
 
     def forward(
         self,
@@ -95,12 +143,13 @@ class LearnedCorrectionNet(nn.Module):
         emb: Tensor,
         erb_fb: Tensor,
         erb_inv_fb: Tensor,
-    ) -> Tensor:
+        return_gates: bool = False,
+    ) -> Tensor | Tuple[Tensor, Dict[str, Tensor]]:
         with torch.amp.autocast(device_type=spec_x.device.type, enabled=False):
             sx = spec_x.to(dtype=torch.complex64)
             sy = spec_y.to(dtype=torch.complex64)
             sr = sx - sy
-            band_feats = self.compute_band_features(sx, sy, sr, erb_fb)
+            band_feats, speech_keep = self.compute_band_features(sx, sy, sr, erb_fb)
             inp = torch.cat([emb.float(), band_feats], dim=-1)
 
             h = self.corr_act(self.corr_in(inp))
@@ -111,13 +160,35 @@ class LearnedCorrectionNet(nn.Module):
             b, t_len, _ = raw.shape
             logits_a = raw[..., : self.nb_erb]
             logits_b = raw[..., self.nb_erb : 2 * self.nb_erb]
-            logits_c = raw[..., 2 * self.nb_erb :]
+            if self.signed_eq or self.max_boost > 0.0:
+                logits_g = raw[..., 2 * self.nb_erb : 3 * self.nb_erb]
+                logits_c = raw[..., 3 * self.nb_erb :]
+            else:
+                logits_g = None
+                logits_c = raw[..., 2 * self.nb_erb :]
 
             a_erb = self.max_atten * torch.sigmoid(logits_a)
             b_erb = self.max_recover * torch.sigmoid(logits_b) * (1.0 - a_erb)
             inv_fb = erb_inv_fb.to(device=sx.device, dtype=torch.float32)
             a_full = torch.matmul(a_erb, inv_fb)
             b_full = torch.matmul(b_erb, inv_fb)
+
+            base = (1.0 - a_full) * sy + b_full * sr
+            eq_db_applied: Tensor | None = None
+            if logits_g is not None:
+                if self.signed_eq:
+                    raw_eq_db = self.max_eq_db * torch.tanh(logits_g)
+                    eq_db_smooth = self._smooth_eq_db(raw_eq_db)
+                    gate_pos = speech_keep * (1.0 - a_erb)
+                    # Note: torch.where(x >= 0, ...) preserves non-zero gradient (gate_pos) at x == 0,
+                    # whereas relu(x) - relu(-x) has zero subgradient at x == 0 and deadlocks zero-init.
+                    eq_db_applied = torch.where(eq_db_smooth >= 0.0, eq_db_smooth * gate_pos, eq_db_smooth)
+                    g_erb = torch.pow(10.0, eq_db_applied * 0.05)
+                else:
+                    g_erb = 1.0 + self.max_boost * torch.sigmoid(logits_g) * (1.0 - a_erb)
+                    eq_db_applied = 20.0 * torch.log10(g_erb.clamp_min(1e-6))
+                g_full = torch.matmul(g_erb, inv_fb)
+                base = base * g_full
 
             delta = self.max_cplx_scale * torch.tanh(logits_c.view(b, t_len, self.nb_df, 2))
             taper = self.w_taper.to(device=sx.device, dtype=torch.float32).view(1, 1, self.nb_df)
@@ -127,19 +198,40 @@ class LearnedCorrectionNet(nn.Module):
             c_lo = torch.complex(c_re, c_im)
             c_full = F.pad(c_lo, (0, self.freq_bins - self.nb_df))
 
-            s_hat = (1.0 - a_full) * sy + b_full * sr + c_full
-            return s_hat
+            s_hat = base + c_full
+            if not return_gates:
+                return s_hat
+            gates = {"a_erb": a_erb, "b_erb": b_erb}
+            if eq_db_applied is not None:
+                gates["eq_db"] = eq_db_applied
+            return s_hat, gates
 
 
 class SuiteFilterV5(nn.Module):
-    def __init__(self, df3: DF3Core | None = None, freeze_backbone: bool = True):
+    def __init__(
+        self,
+        df3: DF3Core | None = None,
+        freeze_backbone: bool = True,
+        enable_erb_boost: bool = False,
+        max_atten: float | None = None,
+        max_boost: float = 1.5,
+        max_eq_db: float | None = None,
+    ):
         super().__init__()
         self.df3 = df3 if df3 is not None else DF3Core()
+        self.erb_boost_enabled = bool(enable_erb_boost)
+        resolved_atten = (0.85 if self.erb_boost_enabled else 0.75) if max_atten is None else float(max_atten)
+        resolved_eq_db = (12.0 if self.erb_boost_enabled else 0.0) if max_eq_db is None else float(max_eq_db)
+        resolved_boost = 0.0 if resolved_eq_db > 0.0 else (float(max_boost) if self.erb_boost_enabled else 0.0)
+        self.signed_eq_enabled = resolved_eq_db > 0.0
         self.correction = LearnedCorrectionNet(
             emb_dim=512,
             nb_erb=self.df3.nb_erb,
             nb_df=self.df3.nb_df,
             freq_bins=self.df3.freq_bins,
+            max_atten=resolved_atten,
+            max_boost=resolved_boost,
+            max_eq_db=resolved_eq_db,
         )
         self.backbone_frozen = False
         self.decoders_only = False
@@ -153,9 +245,20 @@ class SuiteFilterV5(nn.Module):
         zip_path: str | Path,
         freeze_backbone: bool = True,
         device: torch.device | str | None = None,
+        enable_erb_boost: bool = False,
+        max_atten: float | None = None,
+        max_boost: float = 1.5,
+        max_eq_db: float | None = None,
     ) -> "SuiteFilterV5":
         df3 = load_df3_from_zip(zip_path, strict=True, device=device)
-        model = cls(df3=df3, freeze_backbone=freeze_backbone)
+        model = cls(
+            df3=df3,
+            freeze_backbone=freeze_backbone,
+            enable_erb_boost=enable_erb_boost,
+            max_atten=max_atten,
+            max_boost=max_boost,
+            max_eq_db=max_eq_db,
+        )
         if device is not None:
             model = model.to(device)
         return model

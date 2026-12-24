@@ -4,6 +4,10 @@ use alloc::vec::Vec;
 pub const HEADER_SIZE: usize = 64;
 pub const MAGIC_WEIGHTS: [u8; 4] = *b"SFLT";
 pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION_V6: u32 = 6;
+pub const FLAG_ERB_BOOST: u32 = 1 << 0;
+pub const FLAG_SIGNED_EQ: u32 = 1 << 1;
+pub const KNOWN_V6_FLAGS: u32 = FLAG_ERB_BOOST | FLAG_SIGNED_EQ;
 pub const DTYPE_FP32: u32 = 0;
 pub const DTYPE_FP16: u32 = 1;
 pub const DTYPE_INT8: u32 = 2;
@@ -23,6 +27,8 @@ pub const EXPECTED_NUM_TENSORS: usize = 75;
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub version: u32,
+    pub flags: u32,
     pub sample_rate: usize,
     pub fft_size: usize,
     pub hop_len: usize,
@@ -288,7 +294,7 @@ impl Weights {
             return None;
         }
         let version = read_u32_le(data, 4)?;
-        if version != FORMAT_VERSION {
+        if version != FORMAT_VERSION && version != FORMAT_VERSION_V6 {
             return None;
         }
         let sample_rate = read_u32_le(data, 8)? as usize;
@@ -303,6 +309,14 @@ impl Weights {
         let corr_hidden = read_u32_le(data, 44)? as usize;
         let num_tensors = read_u32_le(data, 48)? as usize;
         let norm_alpha = read_f32_le(data, 52);
+        let flags = if version == FORMAT_VERSION {
+            0
+        } else {
+            read_u32_le(data, 56)?
+        };
+        if (flags & !KNOWN_V6_FLAGS) != 0 {
+            return None;
+        }
 
         if sample_rate != EXPECTED_SR
             || fft_size != EXPECTED_FFT
@@ -323,6 +337,8 @@ impl Weights {
         }
 
         let cfg = ModelConfig {
+            version,
+            flags,
             sample_rate,
             fft_size,
             hop_len,
@@ -380,9 +396,21 @@ impl Weights {
         let df_dec_skip_w = cur.read_tensor(DTYPE_FP16, 256, 32)?;
         let df_dec_out_w = cur.read_tensor(DTYPE_FP16, 960, 16)?;
 
-        let corr_in = cur.read_linear(64, 608)?;
+        let has_signed_eq = (flags & FLAG_SIGNED_EQ) != 0;
+        let has_extra_erb_gate = (flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)) != 0;
+        let corr_in_dim = if has_signed_eq {
+            512 + 4 * nb_erb
+        } else {
+            512 + 3 * nb_erb
+        };
+        let corr_out_dim = if has_extra_erb_gate {
+            3 * nb_erb + 2 * nb_df
+        } else {
+            2 * nb_erb + 2 * nb_df
+        };
+        let corr_in = cur.read_linear(64, corr_in_dim)?;
         let corr_gru = cur.read_gru(DTYPE_FP16, 64, 64)?;
-        let corr_out = cur.read_linear(256, 64)?;
+        let corr_out = cur.read_linear(corr_out_dim, 64)?;
 
         if cur.tensor_count != num_tensors || cur.pos != data.len() - HEADER_SIZE {
             return None;

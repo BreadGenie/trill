@@ -27,6 +27,10 @@ from .streaming import StreamingSuiteFilterV5, extract_fused_params
 
 MAGIC_SFLT = b"SFLT"
 SFLT_VERSION = 5
+SFLT_VERSION_V6 = 6
+FLAG_ERB_BOOST = 1 << 0
+FLAG_SIGNED_EQ = 1 << 1
+KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ
 HEADER_SIZE = 64
 ALIGN_BYTES = 16
 
@@ -142,18 +146,51 @@ def _tensor_rows_cols(shape: Tuple[int, ...]) -> Tuple[int, int]:
     return rows, cols
 
 
+def _tensor_specs_for_flags(flags: int) -> List[Tuple[str, Tuple[int, ...], int]]:
+    if (flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)) == 0:
+        return TENSOR_SPECS
+    specs = list(TENSOR_SPECS)
+    if (flags & FLAG_SIGNED_EQ) != 0:
+        corr_in = 512 + 4 * NB_ERB
+        specs[-8] = ("corr.in.w", (64, corr_in), DTYPE_FP16)
+    corr_out = 3 * NB_ERB + 2 * NB_DF
+    specs[-2] = ("corr.out.w", (corr_out, 64), DTYPE_FP16)
+    specs[-1] = ("corr.out.b", (corr_out,), DTYPE_FP32)
+    return specs
+
+
 def load_v5_checkpoint(df3_zip: Path, ckpt_path: Path) -> SuiteFilterV5:
-    model = SuiteFilterV5.from_df3_zip(df3_zip, freeze_backbone=False)
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    erb_boost = False
+    max_eq_db: float | None = None
     if isinstance(ckpt, dict):
-        if "ema" in ckpt:
-            sd = ckpt["ema"]
-        elif "model" in ckpt:
-            sd = ckpt["model"]
+        if "model" in ckpt:
+            sd = dict(ckpt["model"])
+            if "ema" in ckpt and isinstance(ckpt["ema"], dict):
+                for k, v in ckpt["ema"].items():
+                    if k in sd:
+                        sd[k] = v
+        elif "ema" in ckpt:
+            sd = dict(ckpt["ema"])
         else:
-            sd = ckpt
+            sd = dict(ckpt)
+        if "erb_boost" in ckpt:
+            erb_boost = bool(ckpt["erb_boost"])
+        if "max_eq_db" in ckpt:
+            max_eq_db = float(ckpt["max_eq_db"])
     else:
-        sd = ckpt
+        sd = dict(ckpt)
+    if not erb_boost and "correction.corr_out.bias" in sd:
+        erb_boost = int(sd["correction.corr_out.bias"].shape[0]) == (3 * NB_ERB + 2 * NB_DF)
+    if max_eq_db is None and "correction.corr_in.weight" in sd:
+        in_dim = int(sd["correction.corr_in.weight"].shape[1])
+        max_eq_db = 12.0 if in_dim == (512 + 4 * NB_ERB) else 0.0
+    model = SuiteFilterV5.from_df3_zip(
+        df3_zip,
+        freeze_backbone=False,
+        enable_erb_boost=erb_boost,
+        max_eq_db=max_eq_db,
+    )
     model.load_state_dict(sd, strict=True)
     model.eval()
     return model
@@ -167,6 +204,14 @@ def export_sflt_v5(
     params = extract_fused_params(model)
     widths = erb_widths(SAMPLE_RATE, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS).astype(np.uint32)
     norm_alpha = float(calc_norm_alpha(SAMPLE_RATE, HOP_SIZE, NORM_TAU))
+    if model.signed_eq_enabled:
+        flags = FLAG_SIGNED_EQ
+    elif model.erb_boost_enabled:
+        flags = FLAG_ERB_BOOST
+    else:
+        flags = 0
+    version = SFLT_VERSION_V6 if flags != 0 else SFLT_VERSION
+    specs = _tensor_specs_for_flags(flags)
 
     payload = bytearray()
     _align_buf(payload)
@@ -177,7 +222,7 @@ def export_sflt_v5(
     n_fp16 = 0
     n_fp32 = 0
 
-    for name, expected_shape, dtype_code in TENSOR_SPECS:
+    for name, expected_shape, dtype_code in specs:
         t = params[name].detach().float().cpu().numpy()
         if tuple(t.shape) != expected_shape:
             raise ValueError(f"Tensor {name} shape mismatch: {tuple(t.shape)} vs {expected_shape}")
@@ -220,7 +265,7 @@ def export_sflt_v5(
     header = struct.pack(
         "<4sIIIIIIIIIIIIfII",
         MAGIC_SFLT,
-        SFLT_VERSION,
+        version,
         SAMPLE_RATE,
         FFT_SIZE,
         HOP_SIZE,
@@ -231,9 +276,9 @@ def export_sflt_v5(
         256,
         256,
         64,
-        len(TENSOR_SPECS),
+        len(specs),
         norm_alpha,
-        0,
+        flags,
         0,
     )
     if len(header) != HEADER_SIZE:
@@ -246,7 +291,9 @@ def export_sflt_v5(
     gz_bytes = gzip.compress(blob, compresslevel=9)
     meta: Dict[str, object] = {
         "format": "SFLT",
-        "version": SFLT_VERSION,
+        "version": version,
+        "flags": flags,
+        "erb_boost": bool(flags & FLAG_ERB_BOOST),
         "quant_scheme": "keep_df_mixed_int8_fp16",
         "sample_rate": SAMPLE_RATE,
         "fft_size": FFT_SIZE,
@@ -257,7 +304,7 @@ def export_sflt_v5(
         "norm_alpha": norm_alpha,
         "raw_bytes": len(blob),
         "gzip_bytes": len(gz_bytes),
-        "counts": {"int8": n_int8, "fp16": n_fp16, "fp32": n_fp32, "total": len(TENSOR_SPECS)},
+        "counts": {"int8": n_int8, "fp16": n_fp16, "fp32": n_fp32, "total": len(specs)},
         "erb_widths": [int(x) for x in widths.tolist()],
         "tensors": manifest_tensors,
     }
@@ -294,8 +341,12 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
         _flags,
         _reserved,
     ) = struct.unpack_from("<4sIIIIIIIIIIIIfII", data, 0)
-    if magic != MAGIC_SFLT or version != SFLT_VERSION:
+    if magic != MAGIC_SFLT or version not in (SFLT_VERSION, SFLT_VERSION_V6):
         raise ValueError(f"Invalid SFLT header: magic={magic!r}, version={version}")
+    flags = 0 if version == SFLT_VERSION else int(_flags)
+    if (flags & ~KNOWN_V6_FLAGS) != 0:
+        raise ValueError(f"Unsupported SFLT v6 flags: {flags:#x}")
+    specs = _tensor_specs_for_flags(flags)
     if (sr, fft_size, hop_size, nb_erb, nb_df, df_order) != (
         SAMPLE_RATE,
         FFT_SIZE,
@@ -307,8 +358,8 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
         raise ValueError("Unexpected SFLT model dimensions")
     if (conv_ch, emb_hidden, df_hidden, corr_hidden) != (64, 256, 256, 64):
         raise ValueError("Unexpected SFLT hidden dimensions")
-    if num_tensors != len(TENSOR_SPECS):
-        raise ValueError(f"Expected {len(TENSOR_SPECS)} tensors, got {num_tensors}")
+    if num_tensors != len(specs):
+        raise ValueError(f"Expected {len(specs)} tensors, got {num_tensors}")
 
     pos = HEADER_SIZE
     pos = _align_pos(pos)
@@ -316,7 +367,7 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
     pos += nb_erb * 4
 
     params: Dict[str, Tensor] = {}
-    for name, expected_shape, expected_dtype in TENSOR_SPECS:
+    for name, expected_shape, expected_dtype in specs:
         pos = _align_pos(pos)
         dtype_code, rows, cols, _res = struct.unpack_from("<IIII", data, pos)
         pos += 16
@@ -349,7 +400,11 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
     if pos != len(data):
         raise ValueError(f"Trailing bytes in SFLT file: pos={pos}, len={len(data)}")
 
-    engine = StreamingSuiteFilterV5(params, widths=widths)
+    engine = StreamingSuiteFilterV5(
+        params,
+        widths=widths,
+        enable_erb_boost=bool(flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)),
+    )
     engine.norm_alpha = float(norm_alpha)
     return engine
 

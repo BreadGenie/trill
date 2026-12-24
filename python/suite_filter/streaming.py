@@ -163,7 +163,12 @@ def _pw_bn_relu(x_cf: Tensor, pw: Tensor, b: Tensor) -> Tensor:
 
 
 class StreamingSuiteFilterV5:
-    def __init__(self, params: Dict[str, Tensor], widths: np.ndarray | None = None):
+    def __init__(
+        self,
+        params: Dict[str, Tensor],
+        widths: np.ndarray | None = None,
+        enable_erb_boost: bool | None = None,
+    ):
         self.params = {k: v.detach().float().cpu().contiguous() for k, v in params.items()}
         self.widths = (
             erb_widths(SAMPLE_RATE, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS).astype(np.int64)
@@ -182,8 +187,17 @@ class StreamingSuiteFilterV5:
             idx = torch.arange(fade_len + 1, dtype=torch.float32)
             taper[80:] = 0.5 * (1.0 + torch.cos(math.pi * idx / float(fade_len)))
         self.w_taper = taper
-        self.max_atten = 0.75
+        corr_out_dim = int(self.params["corr.out.b"].shape[0])
+        inferred_boost = corr_out_dim == (3 * NB_ERB + 2 * NB_DF)
+        self.erb_boost_enabled = inferred_boost if enable_erb_boost is None else bool(enable_erb_boost)
+        corr_in_dim = int(self.params["corr.in.w"].shape[1])
+        self.signed_eq_enabled = self.erb_boost_enabled and (corr_in_dim == 512 + 4 * NB_ERB)
+        self.max_atten = 0.85 if self.erb_boost_enabled else 0.75
         self.max_recover = 0.20
+        self.max_boost = 0.0 if self.signed_eq_enabled else (1.5 if self.erb_boost_enabled else 0.0)
+        self.max_eq_db = 12.0 if self.signed_eq_enabled else 0.0
+        self.mic_tilt_alpha = 0.04
+        self.eq_smooth_alpha = 0.85
         self.max_cplx_scale = 0.15
         self.lookahead = CONV_LOOKAHEAD
         self.reset()
@@ -191,7 +205,14 @@ class StreamingSuiteFilterV5:
     @classmethod
     def from_model(cls, model: SuiteFilterV5) -> "StreamingSuiteFilterV5":
         model.eval()
-        return cls(extract_fused_params(model))
+        inst = cls(extract_fused_params(model), enable_erb_boost=model.erb_boost_enabled)
+        inst.max_atten = float(model.correction.max_atten)
+        inst.max_recover = float(model.correction.max_recover)
+        inst.max_boost = float(model.correction.max_boost)
+        inst.max_eq_db = float(model.correction.max_eq_db)
+        inst.signed_eq_enabled = bool(model.correction.signed_eq)
+        inst.max_cplx_scale = float(model.correction.max_cplx_scale)
+        return inst
 
     def reset(self) -> None:
         self.prev_pcm = torch.zeros(HOP_SIZE, dtype=torch.float32)
@@ -207,6 +228,8 @@ class StreamingSuiteFilterV5:
         self.df_gru_h0 = torch.zeros(256, dtype=torch.float32)
         self.df_gru_h1 = torch.zeros(256, dtype=torch.float32)
         self.corr_gru_h = torch.zeros(64, dtype=torch.float32)
+        self.mic_tilt_state = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.eq_db_state = torch.zeros(NB_ERB, dtype=torch.float32)
         self.spec_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
         self.spec_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
         self.frame_idx = 0
@@ -398,8 +421,22 @@ class StreamingSuiteFilterV5:
         f_r = torch.log((er + eps_t) / (ex + eps_t)).clamp(-6.0, 2.0)
         log_ex = torch.log(ex + eps_t)
         f_tilt = (log_ex - log_ex.mean()).clamp(-6.0, 6.0)
+        speech_keep = (ey / (ex + eps_t)).clamp(0.0, 1.0)
 
-        corr_in = torch.cat([emb, f_y, f_r, f_tilt], dim=0)
+        if self.signed_eq_enabled:
+            log_ey = torch.log(ey + eps_t)
+            tilt_y = (log_ey - log_ey.mean()).clamp(-6.0, 6.0)
+            ey_mean = float(ey.mean().item())
+            ex_mean = float(ex.mean().item())
+            frame_keep = max(0.0, min(1.0, ey_mean / (ex_mean + 1e-12)))
+            frame_db = 10.0 * math.log10(ey_mean + 1e-12)
+            energy_gate = 1.0 / (1.0 + math.exp(-(frame_db + 55.0) * 0.2))
+            lr_t = self.mic_tilt_alpha * frame_keep * energy_gate
+            self.mic_tilt_state = (1.0 - lr_t) * self.mic_tilt_state + lr_t * tilt_y
+            corr_in = torch.cat([emb, f_y, f_r, f_tilt, self.mic_tilt_state], dim=0)
+        else:
+            corr_in = torch.cat([emb, f_y, f_r, f_tilt], dim=0)
+
         ch = F.silu(F.linear(corr_in, p["corr.in.w"], p["corr.in.b"]))
         self.corr_gru_h = _gru_step(
             ch,
@@ -415,14 +452,34 @@ class StreamingSuiteFilterV5:
         a_full = torch.matmul(a_erb, self.erb_inv_fb)
         b_full = torch.matmul(b_erb, self.erb_inv_fb)
 
-        delta = self.max_cplx_scale * torch.tanh(raw[2 * NB_ERB :].view(NB_DF, 2))
+        s_hat_re = (1.0 - a_full) * sy_re + b_full * sr_re
+        s_hat_im = (1.0 - a_full) * sy_im + b_full * sr_im
+
+        if self.signed_eq_enabled and self.max_eq_db > 0.0:
+            raw_eq_db = self.max_eq_db * torch.tanh(raw[2 * NB_ERB : 3 * NB_ERB])
+            self.eq_db_state = self.eq_smooth_alpha * self.eq_db_state + (1.0 - self.eq_smooth_alpha) * raw_eq_db
+            pos_db = F.relu(self.eq_db_state) * speech_keep * (1.0 - a_erb)
+            neg_db = -F.relu(-self.eq_db_state)
+            g_erb = torch.pow(10.0, (pos_db + neg_db) * 0.05)
+            g_full = torch.matmul(g_erb, self.erb_inv_fb)
+            s_hat_re = s_hat_re * g_full
+            s_hat_im = s_hat_im * g_full
+            cplx_off = 3 * NB_ERB
+        elif self.erb_boost_enabled and self.max_boost > 0.0:
+            g_erb = 1.0 + self.max_boost * torch.sigmoid(raw[2 * NB_ERB : 3 * NB_ERB]) * (1.0 - a_erb)
+            g_full = torch.matmul(g_erb, self.erb_inv_fb)
+            s_hat_re = s_hat_re * g_full
+            s_hat_im = s_hat_im * g_full
+            cplx_off = 3 * NB_ERB
+        else:
+            cplx_off = 2 * NB_ERB
+
+        delta = self.max_cplx_scale * torch.tanh(raw[cplx_off:].view(NB_DF, 2))
         sy_lo_re = sy_re[:NB_DF]
         sy_lo_im = sy_im[:NB_DF]
         c_re = (delta[:, 0] * sy_lo_re - delta[:, 1] * sy_lo_im) * self.w_taper
         c_im = (delta[:, 0] * sy_lo_im + delta[:, 1] * sy_lo_re) * self.w_taper
 
-        s_hat_re = (1.0 - a_full) * sy_re + b_full * sr_re
-        s_hat_im = (1.0 - a_full) * sy_im + b_full * sr_im
         s_hat_re[:NB_DF] = s_hat_re[:NB_DF] + c_re
         s_hat_im[:NB_DF] = s_hat_im[:NB_DF] + c_im
 
@@ -430,6 +487,12 @@ class StreamingSuiteFilterV5:
         time_frame = torch.fft.irfft(s_hat_c, n=FFT_SIZE) * (float(FFT_SIZE) * self.window)
         out = self.ola_buf + time_frame[:HOP_SIZE]
         self.ola_buf.copy_(time_frame[HOP_SIZE:])
+        if self.signed_eq_enabled:
+            knee = 0.95
+            headroom = 0.049
+            ax = out.abs()
+            limited = torch.sign(out) * (knee + headroom * torch.tanh((ax - knee) / headroom))
+            out = torch.where(ax > knee, limited, out)
         return out.numpy().astype(np.float32, copy=True)
 
     def process_wav(self, wav: np.ndarray | Tensor) -> np.ndarray:

@@ -185,3 +185,85 @@ fn test_golden_parity_v5() {
     }
     assert_eq!(out, out2, "reset() did not produce bit-identical output");
 }
+
+#[test]
+fn test_golden_parity_v6() {
+    let weights_v6 = Path::new("/tmp/ns-golden-v6/model_v6.sflt");
+    let golden_path = Path::new("/tmp/ns-golden-v6/golden_vectors.bin");
+    if !weights_v6.exists() || !golden_path.exists() {
+        println!(
+            "skipping v6 golden parity check: {} or {} not present",
+            weights_v6.display(),
+            golden_path.display()
+        );
+        return;
+    }
+    let golden = load_golden(golden_path);
+    let weights = fs::read(weights_v6).expect("failed to read v6 weights");
+    let mut engine = NsEngine::from_weights_bytes(&weights).expect("failed to create v6 engine");
+    assert_eq!(golden.hop_len, HOP_LEN);
+
+    let mut out = vec![0.0f32; golden.num_frames * HOP_LEN];
+    let mut in_frame = [0.0f32; HOP_LEN];
+    let mut out_frame = [0.0f32; HOP_LEN];
+
+    for t in 0..golden.num_frames {
+        in_frame.copy_from_slice(&golden.input_pcm[t * HOP_LEN..(t + 1) * HOP_LEN]);
+        engine.process_frame(&in_frame, &mut out_frame);
+        out[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_frame);
+    }
+
+    let err = max_abs_err(&out, &golden.out_pcm);
+    println!("SFLT v6 max abs error vs PyTorch: {err:.3e}");
+    assert!(err < 1e-4, "SFLT v6 parity failed: max abs err = {err}");
+}
+
+#[test]
+fn test_v6_soft_limiter_prevents_hot_clipping() {
+    let weights_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/trill_v6_m1.sflt");
+    assert!(
+        weights_path.exists(),
+        "expected shipped v6 weights at {}",
+        weights_path.display()
+    );
+    let weights = fs::read(&weights_path).expect("failed to read v6 weights");
+    let mut engine = NsEngine::from_weights_bytes(&weights).expect("failed to create v6 engine");
+
+    // Hot muffled speech-like input (pitch-modulated harmonic voice bursts, peak ~0.95)
+    // triggers positive HF EQ boost in M1.2; without a soft limiter output peaks exceed 1.0.
+    let mut in_frame = [0.0f32; HOP_LEN];
+    let mut out_frame = [0.0f32; HOP_LEN];
+    let mut max_out = 0.0f32;
+    let mut phase = 0.0f32;
+    for t in 0..80 {
+        for i in 0..HOP_LEN {
+            let sec = (t * HOP_LEN + i) as f32 / 48000.0;
+            let f0 = 150.0 + 35.0 * (2.0 * std::f32::consts::PI * 1.7 * sec).sin();
+            phase += 2.0 * std::f32::consts::PI * f0 / 48000.0;
+            let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 3.2 * sec).sin();
+            let mut s = 0.0f32;
+            for h in 1..=28 {
+                let hf = h as f32;
+                let freq = f0 * hf;
+                // Muffled spectral rolloff above 2 kHz
+                let rolloff = if freq > 2000.0 { 0.25 } else { 1.0 };
+                s += (rolloff / hf.powf(0.85)) * (hf * phase).sin();
+            }
+            in_frame[i] = (s * 0.72 * env).clamp(-0.98, 0.98);
+        }
+        engine.process_frame(&in_frame, &mut out_frame);
+        for &v in &out_frame {
+            assert!(v.is_finite(), "non-finite output sample");
+            max_out = max_out.max(v.abs());
+        }
+    }
+    println!("v6 hot muffled max_out = {max_out:.6}");
+    assert!(
+        max_out < 0.9995,
+        "hot v6 output clipped/exceeded soft-limiter ceiling: max_out={max_out}"
+    );
+    assert!(
+        max_out > 0.5,
+        "hot v6 output unexpectedly attenuated: max_out={max_out}"
+    );
+}

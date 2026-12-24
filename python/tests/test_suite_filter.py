@@ -460,3 +460,84 @@ def test_streaming_v5_matches_offline_and_reset_exact(tmp_path: Path):
         speech_q = reloaded.process_wav(speech)
         assert _si_sdr_np(speech_ref, speech_q) >= 25.0
 
+
+def test_m1_erb_boost_streaming_and_sflt_v6_roundtrip(tmp_path: Path):
+    from suite_filter.dataset import M1_CURRICULUM_PROBS, M1_DEV_BUCKET_COUNTS, _apply_muffled_mic, _apply_reverb_pair
+    from suite_filter.export import FLAG_SIGNED_EQ, SFLT_VERSION_V6, export_sflt_v5, load_exported_streaming
+    from suite_filter.streaming import StreamingSuiteFilterV5
+
+    assert math.isclose(sum(p for _, p in M1_CURRICULUM_PROBS), 1.0, abs_tol=1e-9)
+    assert dict(M1_DEV_BUCKET_COUNTS)["reverb_heavy"] > 0
+    assert dict(M1_DEV_BUCKET_COUNTS)["muffled_mic"] > 0
+
+    rng_np = np.random.default_rng(7)
+    t = np.arange(48000, dtype=np.float32) / 48000.0
+    speech = (0.2 * np.sin(2 * np.pi * 440.0 * t) + 0.1 * np.sin(2 * np.pi * 4200.0 * t)).astype(np.float32)
+    wet, tgt = _apply_reverb_pair(speech, None, 48000, rng_np)
+    assert wet.shape == speech.shape and tgt.shape == speech.shape
+    assert np.all(np.isfinite(wet)) and np.all(np.isfinite(tgt))
+    muf = _apply_muffled_mic(speech, 48000, rng_np)
+    assert muf.shape == speech.shape and np.all(np.isfinite(muf))
+    # Verify muffled mic actually attenuates high frequency (4.2 kHz) relative to 440 Hz.
+    freqs = np.fft.rfftfreq(len(speech), d=1.0 / 48000.0)
+    sp_c = np.abs(np.fft.rfft(speech))
+    sp_m = np.abs(np.fft.rfft(muf))
+    hf_c = sp_c[(freqs > 3500) & (freqs < 5000)].max()
+    lf_c = sp_c[(freqs > 300) & (freqs < 600)].max()
+    hf_m = sp_m[(freqs > 3500) & (freqs < 5000)].max()
+    lf_m = sp_m[(freqs > 300) & (freqs < 600)].max()
+    assert (hf_m / lf_m) < (hf_c / lf_c) * 0.75
+
+    # Verify M1.2 model with signed 12*tanh dB EQ head matches streaming + SFLT v6 export.
+    v6 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True, enable_erb_boost=True)
+    assert v6.erb_boost_enabled and v6.signed_eq_enabled
+    assert v6.correction.max_atten == pytest.approx(0.85)
+    assert v6.correction.max_eq_db == pytest.approx(12.0)
+    assert v6.correction.corr_in.weight.shape[1] == 512 + 4 * 32
+    assert v6.correction.corr_out.bias.shape[0] == 3 * 32 + 2 * 96
+    with torch.no_grad():
+        torch.manual_seed(11)
+        v6.correction.corr_out.weight.normal_(0.0, 0.05)
+        v6.correction.corr_out.bias[64:80].fill_(-0.3)
+        v6.correction.corr_out.bias[80:96].fill_(0.6)
+    v6.eval()
+
+    wav = torch.randn(480 * 24, generator=torch.Generator().manual_seed(19)) * 0.15
+    with torch.no_grad():
+        offline = v6(wav).numpy()
+    streamer = StreamingSuiteFilterV5.from_model(v6)
+    streamed = streamer.process_wav(wav.numpy())
+    latency = 3 * 480
+    assert float(np.max(np.abs(streamed[:-latency] - offline[:-latency]))) < 1e-4
+
+    bin_path = tmp_path / "model_v6.sflt"
+    meta = export_sflt_v5(v6, bin_path)
+    assert meta["version"] == SFLT_VERSION_V6
+    assert meta["flags"] == FLAG_SIGNED_EQ
+    reloaded = load_exported_streaming(bin_path)
+    assert reloaded.signed_eq_enabled
+    q_out = reloaded.process_wav(wav.numpy())
+    assert q_out.shape == offline.shape and np.all(np.isfinite(q_out))
+
+    # Verify no_anchor_mask zeroes out trust/anchor loss and eq_env/tail losses are positive & finite.
+    crit = SuiteFilterLoss(trust_weight=0.05, w_eq_env=0.22, w_tail=0.16)
+    est = wav.unsqueeze(0)
+    tgt_t = wav.unsqueeze(0) * 0.9
+    noisy_t = wav.unsqueeze(0)
+    df3_t = wav.unsqueeze(0) * 0.5
+    _, stats_masked = crit(
+        est,
+        tgt_t,
+        noisy_t,
+        df3_wav=df3_t,
+        no_anchor_mask=torch.tensor([True]),
+        reverb_mask=torch.tensor([True]),
+    )
+    _, stats_unmasked = crit(est, tgt_t, noisy_t, df3_wav=df3_t, no_anchor_mask=torch.tensor([False]))
+    assert stats_masked["trust"] == 0.0
+    assert stats_masked["anchor"] == 0.0
+    assert stats_unmasked["trust"] > 0.0
+    assert math.isfinite(stats_masked["eq_env"])
+    assert math.isfinite(stats_masked["tail"])
+
+

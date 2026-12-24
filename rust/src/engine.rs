@@ -3,12 +3,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fft::{RealFft960, FREQ_BINS, N_FFT};
-use crate::math::{ln_f32, sigmoid_f32, sin_cos_f64, sin_f64, sqrt_f32, tanh_f32, PI_F64};
+use crate::math::{ln_f32, pow_f32, sigmoid_f32, sin_cos_f64, sin_f64, sqrt_f32, tanh_f32, PI_F64};
 use crate::simd::{
     conv3x3_fpad1, df_convp_dw, dw_conv1x3, dw_convt1x3_s2, grouped_linear, gru_step, matvec_bias,
     pw_conv_relu, sigmoid_inplace, silu_inplace, tanh_inplace,
 };
-use crate::weights::Weights;
+use crate::weights::{Weights, FLAG_ERB_BOOST, FLAG_SIGNED_EQ};
 
 pub const SAMPLE_RATE: usize = 48000;
 pub const HOP_LEN: usize = 480;
@@ -20,8 +20,12 @@ const CONV_CH: usize = 64;
 const EMB_DIM: usize = 512;
 const HID_DIM: usize = 256;
 const CORR_HID: usize = 64;
-const CORR_IN: usize = EMB_DIM + 3 * NB_ERB;
-const CORR_OUT: usize = 2 * NB_ERB + 2 * NB_DF;
+const CORR_IN_V5: usize = EMB_DIM + 3 * NB_ERB;
+const CORR_IN_MAX: usize = EMB_DIM + 4 * NB_ERB;
+const CORR_OUT_V5: usize = 2 * NB_ERB + 2 * NB_DF;
+const CORR_OUT_MAX: usize = 3 * NB_ERB + 2 * NB_DF;
+const MIC_TILT_ALPHA: f32 = 0.04;
+const EQ_SMOOTH_ALPHA: f32 = 0.85;
 const WNORM: f32 = 1.0 / (N_FFT as f32);
 const TEN_OVER_LN10: f32 = 4.342944819032518;
 
@@ -101,19 +105,44 @@ pub struct NsEngine {
     sr_im: [f32; FREQ_BINS],
     s_hat_re: [f32; FREQ_BINS],
     s_hat_im: [f32; FREQ_BINS],
-    corr_in_vec: [f32; CORR_IN],
+    corr_in_vec: [f32; CORR_IN_MAX],
+    corr_in_dim: usize,
     corr_h: [f32; CORR_HID],
-    corr_raw: [f32; CORR_OUT],
+    corr_raw: [f32; CORR_OUT_MAX],
+    corr_out_dim: usize,
+    has_erb_boost: bool,
+    has_signed_eq: bool,
+    max_atten: f32,
+    max_boost: f32,
+    max_eq_db: f32,
+    mic_tilt_state: [f32; NB_ERB],
+    eq_db_state: [f32; NB_ERB],
     corr_gi: [f32; 3 * CORR_HID],
     corr_gh: [f32; 3 * CORR_HID],
     corr_next: [f32; CORR_HID],
     a_erb: [f32; NB_ERB],
     b_erb: [f32; NB_ERB],
+    g_erb: [f32; NB_ERB],
 }
 
 impl NsEngine {
     pub fn from_weights_bytes(bytes: &[u8]) -> Option<Self> {
         let weights = Weights::from_bytes(bytes)?;
+        let has_signed_eq = (weights.cfg.flags & FLAG_SIGNED_EQ) != 0;
+        let has_erb_boost = (weights.cfg.flags & FLAG_ERB_BOOST) != 0 || has_signed_eq;
+        let corr_in_dim = if has_signed_eq {
+            CORR_IN_MAX
+        } else {
+            CORR_IN_V5
+        };
+        let corr_out_dim = if has_erb_boost {
+            CORR_OUT_MAX
+        } else {
+            CORR_OUT_V5
+        };
+        let max_atten = if has_erb_boost { 0.85 } else { 0.75 };
+        let max_boost = if has_erb_boost && !has_signed_eq { 1.5 } else { 0.0 };
+        let max_eq_db = if has_signed_eq { 12.0 } else { 0.0 };
         let mut window = [0.0f32; N_FFT];
         let half = (N_FFT / 2) as f64;
         for i in 0..N_FFT {
@@ -224,14 +253,24 @@ impl NsEngine {
             sr_im: [0.0; FREQ_BINS],
             s_hat_re: [0.0; FREQ_BINS],
             s_hat_im: [0.0; FREQ_BINS],
-            corr_in_vec: [0.0; CORR_IN],
+            corr_in_vec: [0.0; CORR_IN_MAX],
+            corr_in_dim,
             corr_h: [0.0; CORR_HID],
-            corr_raw: [0.0; CORR_OUT],
+            corr_raw: [0.0; CORR_OUT_MAX],
+            corr_out_dim,
+            has_erb_boost,
+            has_signed_eq,
+            max_atten,
+            max_boost,
+            max_eq_db,
+            mic_tilt_state: [0.0; NB_ERB],
+            eq_db_state: [0.0; NB_ERB],
             corr_gi: [0.0; 3 * CORR_HID],
             corr_gh: [0.0; 3 * CORR_HID],
             corr_next: [0.0; CORR_HID],
             a_erb: [0.0; NB_ERB],
             b_erb: [0.0; NB_ERB],
+            g_erb: [1.0; NB_ERB],
         };
         engine.reset();
         Some(engine)
@@ -257,6 +296,8 @@ impl NsEngine {
         self.df_gru_h0 = [0.0; HID_DIM];
         self.df_gru_h1 = [0.0; HID_DIM];
         self.corr_gru_h = [0.0; CORR_HID];
+        self.mic_tilt_state = [0.0; NB_ERB];
+        self.eq_db_state = [0.0; NB_ERB];
         self.frame_idx = 0;
     }
 
@@ -708,6 +749,7 @@ impl NsEngine {
         self.corr_in_vec[..EMB_DIM].copy_from_slice(&self.emb);
         let mut log_ex = [0.0f32; NB_ERB];
         let mut mean_log_ex = 0.0f32;
+        let mut speech_keep = [0.0f32; NB_ERB];
         for b in 0..NB_ERB {
             let fy = ln_f32((ey[b] + eps_t) / (ex[b] + eps_t)).clamp(-6.0, 2.0);
             let fr = ln_f32((er[b] + eps_t) / (ex[b] + eps_t)).clamp(-6.0, 2.0);
@@ -716,19 +758,44 @@ impl NsEngine {
             self.corr_in_vec[EMB_DIM + NB_ERB + b] = fr;
             log_ex[b] = lex;
             mean_log_ex += lex;
+            speech_keep[b] = (ey[b] / (ex[b] + eps_t)).clamp(0.0, 1.0);
         }
         mean_log_ex /= NB_ERB as f32;
         for b in 0..NB_ERB {
             self.corr_in_vec[EMB_DIM + 2 * NB_ERB + b] = (log_ex[b] - mean_log_ex).clamp(-6.0, 6.0);
         }
 
+        if self.has_signed_eq {
+            let mut log_ey = [0.0f32; NB_ERB];
+            let mut mean_log_ey = 0.0f32;
+            let mut mean_ey = 0.0f32;
+            for b in 0..NB_ERB {
+                let ley = ln_f32(ey[b] + eps_t);
+                log_ey[b] = ley;
+                mean_log_ey += ley;
+                mean_ey += ey[b];
+            }
+            mean_log_ey /= NB_ERB as f32;
+            mean_ey /= NB_ERB as f32;
+            let frame_keep = (mean_ey / (mean_ex + 1e-12)).clamp(0.0, 1.0);
+            let frame_db = ln_f32(mean_ey + 1e-12) * TEN_OVER_LN10;
+            let energy_gate = sigmoid_f32((frame_db + 55.0) * 0.2);
+            let lr_t = MIC_TILT_ALPHA * frame_keep * energy_gate;
+            let one_minus_lr = 1.0 - lr_t;
+            for b in 0..NB_ERB {
+                let ty = (log_ey[b] - mean_log_ey).clamp(-6.0, 6.0);
+                self.mic_tilt_state[b] = one_minus_lr * self.mic_tilt_state[b] + lr_t * ty;
+                self.corr_in_vec[EMB_DIM + 3 * NB_ERB + b] = self.mic_tilt_state[b];
+            }
+        }
+
         matvec_bias(
             &mut self.corr_h,
             &w.corr_in.weight,
-            &self.corr_in_vec,
+            &self.corr_in_vec[..self.corr_in_dim],
             &w.corr_in.bias,
             CORR_HID,
-            CORR_IN,
+            self.corr_in_dim,
         );
         silu_inplace(&mut self.corr_h);
         gru_step(
@@ -746,32 +813,62 @@ impl NsEngine {
         );
         self.corr_gru_h = self.corr_next;
         matvec_bias(
-            &mut self.corr_raw,
+            &mut self.corr_raw[..self.corr_out_dim],
             &w.corr_out.weight,
             &self.corr_gru_h,
             &w.corr_out.bias,
-            CORR_OUT,
+            self.corr_out_dim,
             CORR_HID,
         );
 
+        let max_atten = self.max_atten;
+        let max_boost = self.max_boost;
+        let max_eq_db = self.max_eq_db;
+        let has_erb_boost = self.has_erb_boost;
+        let has_signed_eq = self.has_signed_eq;
         for b in 0..NB_ERB {
-            let a = 0.75 * sigmoid_f32(self.corr_raw[b]);
+            let a = max_atten * sigmoid_f32(self.corr_raw[b]);
             let bb = 0.20 * sigmoid_f32(self.corr_raw[NB_ERB + b]) * (1.0 - a);
             self.a_erb[b] = a;
             self.b_erb[b] = bb;
+            if has_signed_eq {
+                let raw_db = max_eq_db * tanh_f32(self.corr_raw[2 * NB_ERB + b]);
+                let sm = EQ_SMOOTH_ALPHA * self.eq_db_state[b] + (1.0 - EQ_SMOOTH_ALPHA) * raw_db;
+                self.eq_db_state[b] = sm;
+                let applied_db = if sm > 0.0 {
+                    sm * speech_keep[b] * (1.0 - a)
+                } else {
+                    sm
+                };
+                self.g_erb[b] = pow_f32(10.0, applied_db * 0.05);
+            } else if has_erb_boost {
+                self.g_erb[b] = 1.0 + max_boost * sigmoid_f32(self.corr_raw[2 * NB_ERB + b]) * (1.0 - a);
+            }
         }
 
-        for f in 0..FREQ_BINS {
-            let b = self.bin_to_erb[f] as usize;
-            let one_minus_a = 1.0 - self.a_erb[b];
-            let bb = self.b_erb[b];
-            self.s_hat_re[f] = one_minus_a * self.sy_re[f] + bb * self.sr_re[f];
-            self.s_hat_im[f] = one_minus_a * self.sy_im[f] + bb * self.sr_im[f];
+        if has_erb_boost {
+            for f in 0..FREQ_BINS {
+                let b = self.bin_to_erb[f] as usize;
+                let one_minus_a = 1.0 - self.a_erb[b];
+                let bb = self.b_erb[b];
+                let g = self.g_erb[b];
+                self.s_hat_re[f] = g * (one_minus_a * self.sy_re[f] + bb * self.sr_re[f]);
+                self.s_hat_im[f] = g * (one_minus_a * self.sy_im[f] + bb * self.sr_im[f]);
+            }
+        } else {
+            for f in 0..FREQ_BINS {
+                let b = self.bin_to_erb[f] as usize;
+                let one_minus_a = 1.0 - self.a_erb[b];
+                let bb = self.b_erb[b];
+                self.s_hat_re[f] = one_minus_a * self.sy_re[f] + bb * self.sr_re[f];
+                self.s_hat_im[f] = one_minus_a * self.sy_im[f] + bb * self.sr_im[f];
+            }
         }
 
+        let cplx_off = if has_erb_boost { 3 * NB_ERB } else { 2 * NB_ERB };
         for f in 0..NB_DF {
-            let dr = 0.15 * tanh_f32(self.corr_raw[2 * NB_ERB + 2 * f]);
-            let di = 0.15 * tanh_f32(self.corr_raw[2 * NB_ERB + 2 * f + 1]);
+            let dr = 0.15 * tanh_f32(self.corr_raw[cplx_off + 2 * f]);
+            let di = 0.15 * tanh_f32(self.corr_raw[cplx_off + 2 * f + 1]);
             let tp = self.w_taper[f];
             let yr = self.sy_re[f];
             let yi = self.sy_im[f];
@@ -780,9 +877,33 @@ impl NsEngine {
         }
 
         self.fft.irfft_unscaled(&self.s_hat_re, &self.s_hat_im, &mut self.time_out);
-        for i in 0..HOP_LEN {
-            output[i] = self.ola_buf[i] + self.time_out[i] * self.window[i];
-            self.ola_buf[i] = self.time_out[HOP_LEN + i] * self.window[HOP_LEN + i];
+        if has_signed_eq {
+            for i in 0..HOP_LEN {
+                let y = self.ola_buf[i] + self.time_out[i] * self.window[i];
+                output[i] = soft_limit(y);
+                self.ola_buf[i] = self.time_out[HOP_LEN + i] * self.window[HOP_LEN + i];
+            }
+        } else {
+            for i in 0..HOP_LEN {
+                output[i] = self.ola_buf[i] + self.time_out[i] * self.window[i];
+                self.ola_buf[i] = self.time_out[HOP_LEN + i] * self.window[HOP_LEN + i];
+            }
         }
+    }
+}
+
+/// C1-smooth soft-knee peak limiter: exact identity for |x| <= 0.95,
+/// smoothly saturates |x| > 0.95 toward 0.999 to prevent hard int16 clipping
+/// when signed EQ boosts hot inputs.
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.95;
+    const HEADROOM: f32 = 0.049;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let y = KNEE + HEADROOM * tanh_f32((ax - KNEE) / HEADROOM);
+        if x < 0.0 { -y } else { y }
     }
 }
