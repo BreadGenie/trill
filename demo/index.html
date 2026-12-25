@@ -42,6 +42,20 @@
       <header class="header">
         <h1>Trill</h1>
         <div class="header-actions">
+          <div class="tabs model-tabs" id="modelTabs" role="radiogroup" aria-label="Model">
+            <label title="Production default (noise suppression)">
+              <input type="radio" name="model" value="v5" checked />
+              <span>v5</span>
+            </label>
+            <label title="Experimental: dereverb, EQ, and voice lock">
+              <input type="radio" name="model" value="m2" />
+              <span>v6 M2</span>
+            </label>
+            <label title="Experimental: M2 plus declipping and bandwidth extension">
+              <input type="radio" name="model" value="m3" />
+              <span>v6 M3</span>
+            </label>
+          </div>
           <button type="button" class="btn ghost icon-only" id="themeToggle" aria-label="Use dark theme">
             <svg class="icon"><use href="#icon-moon" /></svg>
           </button>
@@ -55,12 +69,29 @@
         </div>
       </header>
 
+      <div class="voice-bar" id="voiceBar" hidden>
+        <div class="voice-info">
+          <span class="voice-dot" id="voiceDot" aria-hidden="true"></span>
+          <span class="voice-status" id="voiceStatus" role="status" aria-live="polite">Voice lock: Off</span>
+        </div>
+        <div class="voice-actions">
+          <button type="button" class="btn subtle" id="enrollBtn">
+            <span class="record-dot" id="enrollDot" aria-hidden="true" hidden></span>
+            <span id="enrollLabel">Enroll voice</span>
+            <span class="timer" id="enrollTimer" hidden>00:00</span>
+          </button>
+          <button type="button" class="btn ghost" id="enrollFileBtn">From file</button>
+          <button type="button" class="btn ghost" id="clearVoiceBtn" hidden>Clear</button>
+          <input type="file" id="enrollFileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
+        </div>
+      </div>
+
       <main>
         <section id="player" aria-label="Record and compare">
           <div class="tracks">
             <div class="track-labels" aria-hidden="true">
               <span data-track="raw">Original</span>
-              <span data-track="clean">Trill</span>
+              <span data-track="clean" id="cleanTrackLabel">Trill v5</span>
             </div>
             <canvas data-role="canvas"></canvas>
           </div>
@@ -107,10 +138,14 @@
               <svg class="icon"><use href="#icon-chevron" /></svg>
             </button>
             <div class="menu" id="samplesMenu" popover role="menu" aria-label="Samples">
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="cafe">Cafe</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="keyboard">Keyboard</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="vacuum">Vacuum</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="dog">Dog</button>
+              <div class="menu-heading" role="presentation">Noise</div>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="cafe" data-file="cafe.mp3">Cafe</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="keyboard" data-file="keyboard.mp3">Keyboard</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="vacuum" data-file="vacuum.mp3">Vacuum</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="dog" data-file="dog.mp3">Dog</button>
+              <div class="menu-heading" role="presentation">Restoration (v6 M3)</div>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="phone" data-file="phone.mp3" data-kind="restoration">8 kHz Phone</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-sample="clipped" data-file="clipped.wav" data-kind="restoration">Clipped Mic</button>
             </div>
           </div>
 
