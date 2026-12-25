@@ -25,6 +25,7 @@ export interface TrillWorkletOptions {
   moduleUrl?: string
   weightsFile?: string
   speakerEmbedding?: Float32Array | null
+  enableAec?: boolean
   bypassUntilReady?: boolean
   readyTimeoutMs?: number
 }
@@ -33,6 +34,8 @@ export interface TrillModelDetails {
   frameSize: number
   sampleRate: number
   weightsBytes: number
+  aecEnabled?: boolean
+  hasNeuralAec?: boolean
 }
 
 export interface TrillWorkletReadyMessage {
@@ -64,6 +67,7 @@ export interface TrillSpeakerEnroller {
 
 export interface TrillStreamOptions extends TrillWorkletOptions {
   context?: AudioContext
+  farEndStream?: MediaStream | null
 }
 
 export interface TrillStreamHandle {
@@ -191,6 +195,7 @@ export async function createTrillWorklet(
   const wasmFile = supportsWasmSimd() ? TRILL_ASSET_FILES.simdWasm : TRILL_ASSET_FILES.scalarWasm
   const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
   const bypassUntilReady = options.bypassUntilReady ?? true
+  const enableAec = options.enableAec ?? false
 
   const weightsFile = options.weightsFile ?? TRILL_ASSET_FILES.weights
 
@@ -203,13 +208,14 @@ export async function createTrillWorklet(
   const node = new AudioWorkletNode(context, TRILL_PROCESSOR_NAME, {
     channelCount: 1,
     channelCountMode: 'explicit',
-    numberOfInputs: 1,
+    numberOfInputs: enableAec ? 2 : 1,
     numberOfOutputs: 1,
     outputChannelCount: [1],
     processorOptions: {
       wasmBytes: cloneToArrayBuffer(wasmBytes),
       weightsBytes: cloneToArrayBuffer(weightsBytes),
       speakerEmbedding: options.speakerEmbedding ? new Float32Array(options.speakerEmbedding) : null,
+      enableAec,
       bypassUntilReady,
     },
   })
@@ -361,12 +367,25 @@ export async function trill(
 ): Promise<TrillStreamHandle> {
   const ownsContext = !options.context
   const context = options.context ?? new AudioContext({ sampleRate: 48000 })
+  const farEndStream = options.farEndStream ?? null
+  const workletOpts: TrillWorkletOptions = farEndStream
+    ? { ...options, enableAec: true }
+    : options
   let worklet: TrillWorkletHandle | undefined
+  let source: MediaStreamAudioSourceNode | undefined
+  let farSource: MediaStreamAudioSourceNode | undefined
+  let destination: MediaStreamAudioDestinationNode | undefined
   try {
-    worklet = await createTrillWorklet(context, options)
-    const source = context.createMediaStreamSource(stream)
-    const destination = context.createMediaStreamDestination()
-    source.connect(worklet.node)
+    worklet = await createTrillWorklet(context, workletOpts)
+    source = context.createMediaStreamSource(stream)
+    destination = context.createMediaStreamDestination()
+    if (farEndStream) {
+      source.connect(worklet.node, 0, 0)
+      farSource = context.createMediaStreamSource(farEndStream)
+      farSource.connect(worklet.node, 0, 1)
+    } else {
+      source.connect(worklet.node)
+    }
     worklet.node.connect(destination)
     await worklet.ready
 
@@ -378,16 +397,20 @@ export async function trill(
       dispose() {
         if (disposed) return
         disposed = true
-        source.disconnect()
+        source?.disconnect()
+        farSource?.disconnect()
         worklet?.dispose()
-        destination.disconnect()
+        destination?.disconnect()
         if (ownsContext) {
           void context.close()
         }
       },
     }
   } catch (err) {
+    source?.disconnect()
+    farSource?.disconnect()
     worklet?.dispose()
+    destination?.disconnect()
     if (ownsContext) {
       void context.close()
     }

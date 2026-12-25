@@ -92,10 +92,11 @@ Audio passes through unprocessed until the model is ready. Set `bypassUntilReady
 
 ### Experimental v6 Models (Opt-In)
 
-`trill_v5.sflt` remains the production default. Two experimental SFLT v6 weights are also bundled for opt-in testing:
+`trill_v5.sflt` remains the production default. Three experimental SFLT v6 weights are also bundled for opt-in testing:
 
 - **`trill_v6_m2.sflt`** (`3.3 MB` gz): Signed EQ, dereverb, soft limiter, and optional personalized voice isolation (`trill_spkenc.sflt`, `0.6 MB` gz).
 - **`trill_v6_m3.sflt`** (`3.4 MB` gz): Everything in M2 plus causal declipping (`+3.26 dB` SI-SDR on hard-clipped speech) and 8/16 → 48 kHz bandwidth extension.
+- **`trill_v6_m4.sflt`** (`3.5 MB` gz): Everything in M3 (bit-exact `0.0` on single-mic calls) plus hybrid acoustic echo cancellation (causal 0–420 ms GCC-PHAT coarse delay estimator + 240 ms two-path Shadow/Main ES-PBFDAF linear AEC + compact causal 39K-param neural residual suppressor, `~0.62 ms/frame` SIMD WASM).
 
 ```ts
 import { createSpeakerEnroller, trill } from '@frappe/trill'
@@ -114,9 +115,17 @@ const clean = await trill(microphone, {
 
 // Clear voice isolation at runtime
 await clean.worklet.setSpeakerEmbedding(null)
+
+// Opt into experimental v6 M4 hybrid neural AEC (2-input AudioWorklet: mic + far-end reference)
+const cleanAec = await trill(microphone, {
+  baseUrl: '/trill',
+  weightsFile: 'trill_v6_m4.sflt',
+  enableAec: true,
+  farEndStream: remoteAudioStream,
+})
 ```
 
-> **Status & caveats:** In streaming WASM benchmarks, v6.1 M3 improves clean-speech PESQ/LSD, hard declipping, muffled speech, and combined 8 kHz + clipping over v5, but still trails v5 slightly on unenrolled VoiceBank+DEMAND (`18.73` vs `19.44 dB` SI-SDR) and two demo noise clips (`dog`, `vacuum`), and 8 kHz BWE has PESQ/listening tradeoffs. See [benchmarks/v6-promotion-gate.md](benchmarks/v6-promotion-gate.md) for the full streaming WASM report.
+> **Status & caveats:** In streaming WASM benchmarks, v6.1 M3 improves clean-speech PESQ/LSD, hard declipping, muffled speech, and combined 8 kHz + clipping over v5, but still trails v5 slightly on unenrolled VoiceBank+DEMAND (`18.73` vs `19.44 dB` SI-SDR) and two demo noise clips (`dog`, `vacuum`), and 8 kHz BWE has PESQ/listening tradeoffs. See [benchmarks/v6-promotion-gate.md](benchmarks/v6-promotion-gate.md) for the M2/M3 streaming WASM report and [benchmarks/m4-report.json](benchmarks/m4-report.json) for M4 hybrid AEC unseen-speaker DNS4 evaluation (`58.8 dB` far-only linear ERLE, `52.0 dB` nonlinear ERLE, `14.4 dB` converged / `12.2 dB` cold-start double-talk SI-SDR, `-0.35 dB` zero-echo headphone gain error). M4 still exhibits residual transient speech attenuation (`7–10%` mean active frames dropped `>6 dB` during double-talk, with individual clip/hangover runs up to `140–240 ms`), and real-room AECMOS and blinded listening validation remain pending.
 
 ## Benchmarks
 

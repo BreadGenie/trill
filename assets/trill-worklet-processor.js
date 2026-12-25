@@ -61,6 +61,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     super()
     const opts = options && options.processorOptions ? options.processorOptions : {}
     this.bypassUntilReady = opts.bypassUntilReady !== false
+    this.enableAec = Boolean(opts.enableAec)
     this.ready = false
     this.disposed = false
     this.initializing = false
@@ -68,11 +69,13 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.exports = null
     this.engine = 0
     this.inPtr = 0
+    this.farPtr = 0
     this.outPtr = 0
     this.frameSize = DEFAULT_FRAME_SIZE
     this.wasmSampleRate = 48000
     this.cachedBuffer = null
     this.inWasmView = null
+    this.farWasmView = null
     this.outWasmView = null
     this.leveler = null
     this.hasPendingSpeakerEmbedding = false
@@ -80,6 +83,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.pendingSpeakerRequestId = null
 
     this.inRing = new Float32Array(RING_CAPACITY)
+    this.farRing = this.enableAec ? new Float32Array(RING_CAPACITY) : null
     this.outRing = new Float32Array(RING_CAPACITY)
     this.inRead = 0
     this.inWrite = 0
@@ -222,8 +226,19 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
 
       const inPtr = ex.alloc(frameSize * 4)
       const outPtr = ex.alloc(frameSize * 4)
-      if (!inPtr || !outPtr) {
+      let farPtr = 0
+      if (this.enableAec) {
+        if (typeof ex.ns_process_frame_aec !== 'function') {
+          if (inPtr) ex.dealloc(inPtr, frameSize * 4)
+          if (outPtr) ex.dealloc(outPtr, frameSize * 4)
+          ex.ns_destroy(engine)
+          throw new Error('WASM binary does not support AEC (missing ns_process_frame_aec)')
+        }
+        farPtr = ex.alloc(frameSize * 4)
+      }
+      if (!inPtr || !outPtr || (this.enableAec && !farPtr)) {
         if (inPtr) ex.dealloc(inPtr, frameSize * 4)
+        if (farPtr) ex.dealloc(farPtr, frameSize * 4)
         if (outPtr) ex.dealloc(outPtr, frameSize * 4)
         ex.ns_destroy(engine)
         throw new Error('Failed to allocate WASM IO buffers')
@@ -232,6 +247,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
       this.exports = ex
       this.engine = engine
       this.inPtr = inPtr
+      this.farPtr = farPtr
       this.outPtr = outPtr
       this.frameSize = frameSize
       this.wasmSampleRate = wasmSampleRate
@@ -254,12 +270,15 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
           )
         }
       }
+      const hasNeuralAec =
+        typeof ex.ns_has_aec === 'function' ? ex.ns_has_aec(engine) === 1 : false
       this.port.postMessage({
         type: 'ready',
         modelDetails: {
           frameSize,
           sampleRate: wasmSampleRate,
           weightsBytes: weightsBytes.length,
+          ...(this.enableAec ? { aecEnabled: true, hasNeuralAec } : {}),
         },
       })
     } catch (err) {
@@ -267,10 +286,12 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
       this.ready = false
       if (this.exports && this.engine) {
         if (this.inPtr) this.exports.dealloc(this.inPtr, this.frameSize * 4)
+        if (this.farPtr) this.exports.dealloc(this.farPtr, this.frameSize * 4)
         if (this.outPtr) this.exports.dealloc(this.outPtr, this.frameSize * 4)
         this.exports.ns_destroy(this.engine)
         this.engine = 0
         this.inPtr = 0
+        this.farPtr = 0
         this.outPtr = 0
       }
       this.port.postMessage({
@@ -294,6 +315,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     if (buf !== this.cachedBuffer) {
       this.cachedBuffer = buf
       this.inWasmView = new Float32Array(buf, this.inPtr, this.frameSize)
+      this.farWasmView = this.farPtr ? new Float32Array(buf, this.farPtr, this.frameSize) : null
       this.outWasmView = new Float32Array(buf, this.outPtr, this.frameSize)
     }
   }
@@ -303,6 +325,7 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.inRead = 0
     this.inWrite = 0
     this.inCount = 0
+    if (this.farRing) this.farRing.fill(0)
     this.outRing.fill(0)
     this.outRead = 0
     this.outWrite = prefill === RING_CAPACITY ? 0 : prefill
@@ -323,15 +346,18 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.ready = false
     if (this.exports && this.engine) {
       if (this.inPtr) this.exports.dealloc(this.inPtr, this.frameSize * 4)
+      if (this.farPtr) this.exports.dealloc(this.farPtr, this.frameSize * 4)
       if (this.outPtr) this.exports.dealloc(this.outPtr, this.frameSize * 4)
       this.exports.ns_destroy(this.engine)
     }
     this.exports = null
     this.engine = 0
     this.inPtr = 0
+    this.farPtr = 0
     this.outPtr = 0
     this.cachedBuffer = null
     this.inWasmView = null
+    this.farWasmView = null
     this.outWasmView = null
   }
 
@@ -363,21 +389,20 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     }
 
     const inRing = this.inRing
+    const farRing = this.farRing
     const outRing = this.outRing
+    const farInput = this.enableAec && inputs.length > 1 ? inputs[1] : null
+    const farChannel = farInput && farInput.length > 0 ? farInput[0] : null
     let inWrite = this.inWrite
     let inCount = this.inCount
     const copyLen = inChannel ? Math.min(inChannel.length, blockLen) : 0
-    for (let i = 0; i < copyLen; i += 1) {
+    const farCopyLen = farChannel ? Math.min(farChannel.length, blockLen) : 0
+    for (let i = 0; i < blockLen; i += 1) {
       if (inCount < RING_CAPACITY) {
-        inRing[inWrite] = inChannel[i]
-        inWrite += 1
-        if (inWrite === RING_CAPACITY) inWrite = 0
-        inCount += 1
-      }
-    }
-    for (let i = copyLen; i < blockLen; i += 1) {
-      if (inCount < RING_CAPACITY) {
-        inRing[inWrite] = 0
+        inRing[inWrite] = i < copyLen ? inChannel[i] : 0
+        if (farRing) {
+          farRing[inWrite] = i < farCopyLen ? farChannel[i] : 0
+        }
         inWrite += 1
         if (inWrite === RING_CAPACITY) inWrite = 0
         inCount += 1
@@ -394,24 +419,47 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     while (this.inCount >= frameSize && outCount + frameSize <= RING_CAPACITY) {
       this.syncViews()
       const inWasm = this.inWasmView
-      for (let i = 0; i < frameSize; i += 1) {
-        inWasm[i] = inRing[inRead]
-        inRead += 1
-        if (inRead === RING_CAPACITY) inRead = 0
-      }
-      this.inCount -= frameSize
-      this.inRead = inRead
+      if (this.enableAec && farRing) {
+        const farWasm = this.farWasmView
+        for (let i = 0; i < frameSize; i += 1) {
+          inWasm[i] = inRing[inRead]
+          farWasm[i] = farRing[inRead]
+          inRead += 1
+          if (inRead === RING_CAPACITY) inRead = 0
+        }
+        this.inCount -= frameSize
+        this.inRead = inRead
 
-      this.leveler.boost(inWasm)
-      this.exports.ns_process_frame(this.engine, this.inPtr, this.outPtr)
+        // In AEC mode, leveling runs downstream of Linear PBFDAF inside Rust.
+        this.exports.ns_process_frame_aec(this.engine, this.inPtr, this.farPtr, this.outPtr)
 
-      this.syncViews()
-      const outWasm = this.outWasmView
-      this.leveler.restore(outWasm)
-      for (let i = 0; i < frameSize; i += 1) {
-        outRing[outWrite] = outWasm[i]
-        outWrite += 1
-        if (outWrite === RING_CAPACITY) outWrite = 0
+        this.syncViews()
+        const outWasm = this.outWasmView
+        for (let i = 0; i < frameSize; i += 1) {
+          outRing[outWrite] = outWasm[i]
+          outWrite += 1
+          if (outWrite === RING_CAPACITY) outWrite = 0
+        }
+      } else {
+        for (let i = 0; i < frameSize; i += 1) {
+          inWasm[i] = inRing[inRead]
+          inRead += 1
+          if (inRead === RING_CAPACITY) inRead = 0
+        }
+        this.inCount -= frameSize
+        this.inRead = inRead
+
+        this.leveler.boost(inWasm)
+        this.exports.ns_process_frame(this.engine, this.inPtr, this.outPtr)
+
+        this.syncViews()
+        const outWasm = this.outWasmView
+        this.leveler.restore(outWasm)
+        for (let i = 0; i < frameSize; i += 1) {
+          outRing[outWrite] = outWasm[i]
+          outWrite += 1
+          if (outWrite === RING_CAPACITY) outWrite = 0
+        }
       }
       outCount += frameSize
       this.outWrite = outWrite

@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::aec::AecPipelineState;
 use crate::bwe_declip::BweDeclipState;
 use crate::fft::{RealFft960, FREQ_BINS, N_FFT};
 use crate::math::{ln_f32, pow_f32, sigmoid_f32, sin_cos_f64, sin_f64, sqrt_f32, tanh_f32, PI_F64};
@@ -10,8 +11,8 @@ use crate::simd::{
     pw_conv_relu, sigmoid_inplace, silu_inplace, tanh_inplace,
 };
 use crate::weights::{
-    Weights, FILM_TOTAL_DIM, FLAG_BWE_DECLIP, FLAG_ERB_BOOST, FLAG_SIGNED_EQ, FLAG_SPEAKER_FILM,
-    SPK_EMB_DIM,
+    Weights, FILM_TOTAL_DIM, FLAG_AEC, FLAG_BWE_DECLIP, FLAG_ERB_BOOST, FLAG_SIGNED_EQ,
+    FLAG_SPEAKER_FILM, SPK_EMB_DIM,
 };
 
 pub const SAMPLE_RATE: usize = 48000;
@@ -138,6 +139,8 @@ pub struct NsEngine {
     b_erb: [f32; NB_ERB],
     g_erb: [f32; NB_ERB],
     bwe_declip: Option<Box<BweDeclipState>>,
+    has_aec: bool,
+    aec_pipe: Option<Box<AecPipelineState>>,
 }
 
 impl NsEngine {
@@ -147,6 +150,7 @@ impl NsEngine {
         let has_erb_boost = (weights.cfg.flags & FLAG_ERB_BOOST) != 0 || has_signed_eq;
         let has_speaker_film = (weights.cfg.flags & FLAG_SPEAKER_FILM) != 0 && weights.spk_film.is_some();
         let has_bwe_declip = (weights.cfg.flags & FLAG_BWE_DECLIP) != 0 && weights.bwe_declip.is_some();
+        let has_aec = (weights.cfg.flags & FLAG_AEC) != 0 && weights.aec_res.is_some();
         let corr_in_dim = if has_signed_eq {
             CORR_IN_MAX
         } else {
@@ -297,9 +301,19 @@ impl NsEngine {
             } else {
                 None
             },
+            has_aec,
+            aec_pipe: if has_aec {
+                Some(Box::new(AecPipelineState::new()))
+            } else {
+                None
+            },
         };
         engine.reset();
         Some(engine)
+    }
+
+    pub fn has_aec(&self) -> bool {
+        self.has_aec
     }
 
     pub fn reset(&mut self) {
@@ -326,6 +340,9 @@ impl NsEngine {
         self.eq_db_state = [0.0; NB_ERB];
         if let Some(bd) = self.bwe_declip.as_mut() {
             bd.reset();
+        }
+        if let Some(pipe) = self.aec_pipe.as_mut() {
+            pipe.reset();
         }
         self.frame_idx = 0;
     }
@@ -387,6 +404,48 @@ impl NsEngine {
     }
 
     pub fn process_frame(&mut self, input: &[f32; HOP_LEN], output: &mut [f32; HOP_LEN]) {
+        self.process_frame_core(input, output, false);
+    }
+
+    /// Two-input Hybrid Neural AEC frame step:
+    /// raw mic + raw far -> Linear PBFDAF -> downstream RustInputLeveler ->
+    /// Declip -> DF3 -> Correction -> BWE -> AecResHead -> iSTFT -> delayed gain restore.
+    pub fn process_frame_aec(
+        &mut self,
+        mic: &[f32; HOP_LEN],
+        far: &[f32; HOP_LEN],
+        output: &mut [f32; HOP_LEN],
+    ) {
+        if self.aec_pipe.is_none() {
+            self.aec_pipe = Some(Box::new(AecPipelineState::new()));
+        }
+        let lin_err = {
+            let pipe = self.aec_pipe.as_mut().unwrap();
+            let mut res = pipe.linear.process_hop(mic, Some(far), &mut self.fft);
+            pipe.leveler
+                .boost(&mut res.lin_err, &mut res.echo_est, &mut res.far_aligned, None);
+            pipe.push_aligned_signals(
+                &res.echo_est,
+                &res.far_aligned,
+                res.far_active,
+                res.erle_db_est,
+                &self.window,
+                &mut self.fft,
+            );
+            res.lin_err
+        };
+        self.process_frame_core(&lin_err, output, true);
+        if let Some(pipe) = self.aec_pipe.as_ref() {
+            pipe.leveler.restore(output);
+        }
+    }
+
+    fn process_frame_core(
+        &mut self,
+        input: &[f32; HOP_LEN],
+        output: &mut [f32; HOP_LEN],
+        aec_mode: bool,
+    ) {
         let mut sanitized = [0.0f32; HOP_LEN];
         for i in 0..HOP_LEN {
             let v = input[i];
@@ -1003,6 +1062,24 @@ impl NsEngine {
                 &self.erb_lens,
                 &self.bin_to_erb,
             );
+        }
+
+        if aec_mode {
+            if let (Some(pipe), Some(aec_w)) =
+                (self.aec_pipe.as_mut(), self.weights.aec_res.as_ref())
+            {
+                pipe.apply_res_frame(
+                    aec_w,
+                    &mut self.s_hat_re,
+                    &mut self.s_hat_im,
+                    &self.spec_hist_re[cur_off..cur_off + FREQ_BINS],
+                    &self.spec_hist_im[cur_off..cur_off + FREQ_BINS],
+                    &ex,
+                    &self.erb_starts,
+                    &self.erb_lens,
+                    &self.bin_to_erb,
+                );
+            }
         }
 
         self.fft.irfft_unscaled(&self.s_hat_re, &self.s_hat_im, &mut self.time_out);

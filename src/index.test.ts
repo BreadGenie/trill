@@ -746,4 +746,153 @@ describe('AudioWorkletProcessor E2E', () => {
       )
     }
   })
+
+  it('supports 2-input AEC mode in SDK and AudioWorklet (echo cancellation, disconnected far-end zero-fill, reset)', async () => {
+    // 1. SDK configures 2 inputs when enableAec/farEndStream is requested, keeping 1-input default.
+    {
+      vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) =>
+          url.endsWith('.wasm') ? responseFor(wasmPayload) : responseFor(weightsPayload),
+        ),
+      )
+      const { trill } = await loadSdk()
+      const owned = makeStreamContext()
+      const micStream = { id: 'mic' } as unknown as MediaStream
+      const farStream = { id: 'far' } as unknown as MediaStream
+
+      const promise = trill(micStream, {
+        baseUrl: '/aec-sdk-test',
+        context: owned.context,
+        farEndStream: farStream,
+      })
+      await vi.waitFor(() => {
+        expect(FakeAudioWorkletNode.instances.length).toBeGreaterThan(0)
+      })
+      const node = FakeAudioWorkletNode.instances.at(-1)!
+      expect(node.options.numberOfInputs).toBe(2)
+      expect(node.options.processorOptions.enableAec).toBe(true)
+      node.port.emitMessage({
+        type: 'ready',
+        modelDetails: { frameSize: 480, sampleRate: 48000, weightsBytes: 6, aecEnabled: true },
+      })
+      const handle = await promise
+      expect(owned.sourceConnect).toHaveBeenCalledWith(node, 0, 0)
+      expect(owned.sourceConnect).toHaveBeenCalledWith(node, 0, 1)
+      handle.dispose()
+      expect(owned.sourceDisconnect).toHaveBeenCalledTimes(2)
+    }
+
+    // 2. Worklet E2E with real SIMD WASM in 2-input AEC mode: suppresses delayed echo, stays finite when far input disconnects.
+    {
+      const wasmBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm))
+      const m3Weights = readFileSync(join(ASSETS_DIR, 'trill_v6_m3.sflt'))
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      const proc = new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: m3Weights.slice().buffer,
+          enableAec: true,
+          bypassUntilReady: false,
+        },
+      })
+      const readyMsg = await waitForProcessorEvent(messages)
+      expect(readyMsg.type).toBe('ready')
+      expect((readyMsg.modelDetails as Record<string, unknown>).aecEnabled).toBe(true)
+
+      // 2.5s far-end voice echoed into mic at 40 ms delay (1920 samples), gain 0.6
+      const farPcm = synthesizeVoice(2.5, 0.25)
+      const delay = 1920
+      const micPcm = new Float32Array(farPcm.length)
+      for (let i = delay; i < micPcm.length; i += 1) {
+        micPcm[i] = farPcm[i - delay] * 0.6
+      }
+
+      const runPaired = (mic: Float32Array, far: Float32Array | null) => {
+        const blockSize = 128
+        const out = new Float32Array(mic.length)
+        const mBlk = new Float32Array(blockSize)
+        const fBlk = new Float32Array(blockSize)
+        const oBlk = new Float32Array(blockSize)
+        for (let off = 0; off < mic.length; off += blockSize) {
+          mBlk.fill(0)
+          fBlk.fill(0)
+          const len = Math.min(blockSize, mic.length - off)
+          mBlk.set(mic.subarray(off, off + len))
+          if (far) fBlk.set(far.subarray(off, off + len))
+          oBlk.fill(0)
+          const keepAlive = far
+            ? proc.process([[mBlk], [fBlk]], [[oBlk]])
+            : proc.process([[mBlk], []], [[oBlk]])
+          expect(keepAlive).toBe(true)
+          out.set(oBlk.subarray(0, len), off)
+        }
+        return out
+      }
+
+      const out1 = runPaired(micPcm, farPcm)
+      const tailStart = Math.floor(48000 * 1.5)
+      const erleDb = levelDb(micPcm.subarray(tailStart)) - levelDb(out1.subarray(tailStart))
+      expect(erleDb).toBeGreaterThan(15)
+
+      // Disconnected far-end input ([]) must zero-fill cleanly and remain finite
+      const outNoFar = runPaired(synthesizeVoice(0.3, 0.2), null)
+      for (let i = 0; i < outNoFar.length; i += 1) {
+        expect(Number.isFinite(outNoFar[i])).toBe(true)
+      }
+
+      // Reset determinism
+      proc.port.onmessage?.({ data: { type: 'reset' } })
+      const out2 = runPaired(micPcm.subarray(0, 4800), farPcm.subarray(0, 4800))
+      proc.port.onmessage?.({ data: { type: 'reset' } })
+      const out3 = runPaired(micPcm.subarray(0, 4800), farPcm.subarray(0, 4800))
+      expect(maxAbsErr(out2, out3)).toBe(0)
+
+      proc.port.onmessage?.({ data: { type: 'dispose' } })
+    }
+
+    // 3. Worklet E2E with shipped M4 (`trill_v6_m4.sflt`, FLAG_AEC = 0x10, 0x1E, 119 tensors) verifies hasNeuralAec === true and real hybrid neural echo cancellation.
+    {
+      const wasmBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm))
+      const m4Weights = readFileSync(join(ASSETS_DIR, 'trill_v6_m4.sflt'))
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      const procM4 = new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: m4Weights.slice().buffer,
+          enableAec: true,
+          bypassUntilReady: false,
+        },
+      })
+      const readyMsg = await waitForProcessorEvent(messages)
+      expect(readyMsg.type).toBe('ready')
+      expect((readyMsg.modelDetails as Record<string, unknown>).aecEnabled).toBe(true)
+      expect((readyMsg.modelDetails as Record<string, unknown>).hasNeuralAec).toBe(true)
+
+      const far = synthesizeVoice(2.0, 0.25)
+      const delay = 1920 // 40 ms
+      const mic = new Float32Array(far.length)
+      for (let i = delay; i < mic.length; i += 1) mic[i] = far[i - delay] * 0.6
+      const out = new Float32Array(mic.length)
+      const mBlk = new Float32Array(128)
+      const fBlk = new Float32Array(128)
+      const oBlk = new Float32Array(128)
+      for (let off = 0; off < mic.length; off += 128) {
+        const len = Math.min(128, mic.length - off)
+        mBlk.fill(0)
+        fBlk.fill(0)
+        mBlk.set(mic.subarray(off, off + len))
+        fBlk.set(far.subarray(off, off + len))
+        oBlk.fill(0)
+        procM4.process([[mBlk], [fBlk]], [[oBlk]])
+        for (let i = 0; i < 128; i += 1) expect(Number.isFinite(oBlk[i])).toBe(true)
+        out.set(oBlk.subarray(0, len), off)
+      }
+      const tailStart = Math.floor(48000 * 1.2)
+      const erleDb = levelDb(mic.subarray(tailStart)) - levelDb(out.subarray(tailStart))
+      expect(erleDb).toBeGreaterThan(25)
+      procM4.port.onmessage?.({ data: { type: 'dispose' } })
+    }
+  })
 })
