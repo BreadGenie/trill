@@ -25,7 +25,7 @@ End-to-end streaming evaluation through the shipping WebAssembly builds ([`asset
 | `assets/trill_simd.wasm` | `86ab663655ce8e21` | 46.7 KB |
 | `assets/trill_scalar.wasm` | `5d7857e62e39cd80` | 39.9 KB |
 | `assets/trill_v5.sflt` | `57fe2231de07c9ee` | 2.83 MB |
-| `assets/trill_v6_m1.sflt` | `289a1f07cec86adf` | 2.84 MB |
+| `assets/trill_v6_m1.sflt` (retired; superseded by v6.1) | `289a1f07cec86adf` | 2.84 MB |
 | `assets/trill_v6_m2.sflt` (**v6.1 M2.3b**) | `168a76d0d18f32f2` | 3.33 MB |
 | `assets/trill_v6_m3.sflt` (**v6.1 M3.1**) | `57b20a629d3448fc` | 3.41 MB |
 

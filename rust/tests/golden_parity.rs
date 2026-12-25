@@ -225,52 +225,54 @@ fn test_golden_parity_v6() {
 
 #[test]
 fn test_v6_soft_limiter_prevents_hot_clipping() {
-    let weights_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/trill_v6_m1.sflt");
-    assert!(
-        weights_path.exists(),
-        "expected shipped v6 weights at {}",
-        weights_path.display()
-    );
-    let weights = fs::read(&weights_path).expect("failed to read v6 weights");
-    let mut engine = NsEngine::from_weights_bytes(&weights).expect("failed to create v6 engine");
+    for rel in ["../assets/trill_v6_m2.sflt", "../assets/trill_v6_m3.sflt"] {
+        let weights_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        assert!(
+            weights_path.exists(),
+            "expected shipped v6 weights at {}",
+            weights_path.display()
+        );
+        let weights = fs::read(&weights_path).expect("failed to read v6 weights");
+        let mut engine = NsEngine::from_weights_bytes(&weights).expect("failed to create v6 engine");
 
-    // Hot muffled speech-like input (pitch-modulated harmonic voice bursts, peak ~0.95)
-    // triggers positive HF EQ boost in M1.2; without a soft limiter output peaks exceed 1.0.
-    let mut in_frame = [0.0f32; HOP_LEN];
-    let mut out_frame = [0.0f32; HOP_LEN];
-    let mut max_out = 0.0f32;
-    let mut phase = 0.0f32;
-    for t in 0..80 {
-        for i in 0..HOP_LEN {
-            let sec = (t * HOP_LEN + i) as f32 / 48000.0;
-            let f0 = 150.0 + 35.0 * (2.0 * std::f32::consts::PI * 1.7 * sec).sin();
-            phase += 2.0 * std::f32::consts::PI * f0 / 48000.0;
-            let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 3.2 * sec).sin();
-            let mut s = 0.0f32;
-            for h in 1..=28 {
-                let hf = h as f32;
-                let freq = f0 * hf;
-                // Muffled spectral rolloff above 2 kHz
-                let rolloff = if freq > 2000.0 { 0.25 } else { 1.0 };
-                s += (rolloff / hf.powf(0.85)) * (hf * phase).sin();
+        // Hot muffled speech-like input (pitch-modulated harmonic voice bursts, peak ~0.95)
+        // exercises signed EQ / restoration; without a soft limiter output peaks exceed 1.0.
+        let mut in_frame = [0.0f32; HOP_LEN];
+        let mut out_frame = [0.0f32; HOP_LEN];
+        let mut max_out = 0.0f32;
+        let mut phase = 0.0f32;
+        for t in 0..80 {
+            for i in 0..HOP_LEN {
+                let sec = (t * HOP_LEN + i) as f32 / 48000.0;
+                let f0 = 150.0 + 35.0 * (2.0 * std::f32::consts::PI * 1.7 * sec).sin();
+                phase += 2.0 * std::f32::consts::PI * f0 / 48000.0;
+                let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 3.2 * sec).sin();
+                let mut s = 0.0f32;
+                for h in 1..=28 {
+                    let hf = h as f32;
+                    let freq = f0 * hf;
+                    // Muffled spectral rolloff above 2 kHz
+                    let rolloff = if freq > 2000.0 { 0.25 } else { 1.0 };
+                    s += (rolloff / hf.powf(0.85)) * (hf * phase).sin();
+                }
+                in_frame[i] = (s * 0.72 * env).clamp(-0.98, 0.98);
             }
-            in_frame[i] = (s * 0.72 * env).clamp(-0.98, 0.98);
+            engine.process_frame(&in_frame, &mut out_frame);
+            for &v in &out_frame {
+                assert!(v.is_finite(), "non-finite output sample");
+                max_out = max_out.max(v.abs());
+            }
         }
-        engine.process_frame(&in_frame, &mut out_frame);
-        for &v in &out_frame {
-            assert!(v.is_finite(), "non-finite output sample");
-            max_out = max_out.max(v.abs());
-        }
+        println!("v6 ({rel}) hot muffled max_out = {max_out:.6}");
+        assert!(
+            max_out < 0.9995,
+            "hot v6 ({rel}) output clipped/exceeded soft-limiter ceiling: max_out={max_out}"
+        );
+        assert!(
+            max_out > 0.5,
+            "hot v6 ({rel}) output unexpectedly attenuated: max_out={max_out}"
+        );
     }
-    println!("v6 hot muffled max_out = {max_out:.6}");
-    assert!(
-        max_out < 0.9995,
-        "hot v6 output clipped/exceeded soft-limiter ceiling: max_out={max_out}"
-    );
-    assert!(
-        max_out > 0.5,
-        "hot v6 output unexpectedly attenuated: max_out={max_out}"
-    );
 }
 
 #[test]

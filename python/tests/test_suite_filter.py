@@ -639,6 +639,3 @@ def test_m2_speaker_encoder_and_film_streaming_roundtrip(tmp_path: Path):
     reloaded.clear_speaker_embedding()
     q_none = reloaded.process_wav(wav.numpy())
     assert float(np.max(np.abs(q_spk - q_none))) > 1e-3
-
-
-
