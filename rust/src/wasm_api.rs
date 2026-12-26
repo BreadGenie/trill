@@ -72,9 +72,44 @@ pub extern "C" fn ns_process_frame(
     }
     unsafe {
         let eng = &mut *engine;
-        let input: &[f32; HOP_LEN] = &*(input_ptr as *const [f32; HOP_LEN]);
-        let output: &mut [f32; HOP_LEN] = &mut *(output_ptr as *mut [f32; HOP_LEN]);
-        eng.process_frame(input, output);
+        let mut input = [0.0f32; HOP_LEN];
+        ptr::copy_nonoverlapping(input_ptr, input.as_mut_ptr(), HOP_LEN);
+        let mut output = [0.0f32; HOP_LEN];
+        eng.process_frame(&input, &mut output);
+        ptr::copy_nonoverlapping(output.as_ptr(), output_ptr, HOP_LEN);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ns_process_frame_aec(
+    engine: *mut NsEngine,
+    mic_ptr: *const f32,
+    far_ptr: *const f32,
+    output_ptr: *mut f32,
+) {
+    if engine.is_null() || mic_ptr.is_null() || far_ptr.is_null() || output_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let eng = &mut *engine;
+        // Copy inputs into local buffers first so arbitrary pointer aliasing (e.g. mic == out) is safe.
+        let mut mic = [0.0f32; HOP_LEN];
+        let mut far = [0.0f32; HOP_LEN];
+        ptr::copy_nonoverlapping(mic_ptr, mic.as_mut_ptr(), HOP_LEN);
+        ptr::copy_nonoverlapping(far_ptr, far.as_mut_ptr(), HOP_LEN);
+        let mut output = [0.0f32; HOP_LEN];
+        eng.process_frame_aec(&mic, &far, &mut output);
+        ptr::copy_nonoverlapping(output.as_ptr(), output_ptr, HOP_LEN);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ns_has_aec(engine: *mut NsEngine) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    unsafe {
+        if (*engine).has_aec() { 1 } else { 0 }
     }
 }
 

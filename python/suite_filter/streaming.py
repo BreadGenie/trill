@@ -6,6 +6,13 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from .aec_res import (
+    AEC_COH_ALPHA,
+    AEC_MIN_GAIN,
+    AEC_RES_HID_DIM,
+    PythonInputLeveler,
+    RustLinearAecBridge,
+)
 from .bwe_declip import (
     BWE_HIDDEN,
     BWE_MAX_AMP,
@@ -174,6 +181,16 @@ def extract_fused_params(model: SuiteFilterV5) -> Dict[str, Tensor]:
         p["bwe.gru.b_hh_l0"] = bh.gru.bias_hh_l0.detach().float().contiguous()
         p["bwe.out.w"] = bh.out_proj.weight.detach().float().contiguous()
         p["bwe.out.b"] = bh.out_proj.bias.detach().float().contiguous()
+    if model.aec_head is not None:
+        ah = model.aec_head
+        p["aec.in.w"] = ah.in_proj.weight.detach().float().contiguous()
+        p["aec.in.b"] = ah.in_proj.bias.detach().float().contiguous()
+        p["aec.gru.w_ih_l0"] = ah.gru.weight_ih_l0.detach().float().contiguous()
+        p["aec.gru.w_hh_l0"] = ah.gru.weight_hh_l0.detach().float().contiguous()
+        p["aec.gru.b_ih_l0"] = ah.gru.bias_ih_l0.detach().float().contiguous()
+        p["aec.gru.b_hh_l0"] = ah.gru.bias_hh_l0.detach().float().contiguous()
+        p["aec.out.w"] = ah.out_proj.weight.detach().float().contiguous()
+        p["aec.out.b"] = ah.out_proj.bias.detach().float().contiguous()
     return p
 
 
@@ -244,6 +261,9 @@ class StreamingSuiteFilterV5:
         self.lookahead = CONV_LOOKAHEAD
         self.speaker_film_enabled = "spk.film.w1" in self.params
         self.bwe_declip_enabled = "declip.in.w" in self.params and "bwe.in.w" in self.params
+        self.aec_enabled = "aec.in.w" in self.params and "aec.out.w" in self.params
+        self.erb_sum_fb = self.erb_inv_fb.transpose(0, 1).contiguous()
+        self.aec_leveler = PythonInputLeveler()
         self.bwe_mask_8k = build_bin_ramp(3350.0, 3850.0)
         self.bwe_mask_16k = build_bin_ramp(7100.0, 7700.0)
         self.bwe_trim_mask = build_bin_ramp(3500.0, 4000.0)
@@ -345,6 +365,24 @@ class StreamingSuiteFilterV5:
         self.bwe_mic_tilt = torch.zeros(NB_ERB, dtype=torch.float32)
         self.bwe_lvl_state = 0.0
         self.bwe_prng_idx = 0
+        # M4 AEC residual head streaming state
+        self.aec_leveler.reset()
+        self.aec_prev_echo = torch.zeros(HOP_SIZE, dtype=torch.float32)
+        self.aec_prev_far = torch.zeros(HOP_SIZE, dtype=torch.float32)
+        self.aec_echo_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.aec_echo_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.aec_far_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.aec_far_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.aec_far_active_hist = [False] * DF_ORDER
+        self.aec_erle_hist = [0.0] * DF_ORDER
+        self.aec_cross_ey_re = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_cross_ey_im = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_cross_ef_re = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_cross_ef_im = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_pow_e_ema = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_pow_y_ema = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_pow_f_ema = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.aec_gru_h = torch.zeros(AEC_RES_HID_DIM, dtype=torch.float32)
         self.frame_idx = 0
 
     def _declip_hop(self, x_in: Tensor) -> Tensor:
@@ -452,6 +490,77 @@ class StreamingSuiteFilterV5:
         return torch.from_numpy(out)
 
     def process_frame(self, frame_480: np.ndarray | Tensor) -> np.ndarray:
+        return self._process_frame_core(frame_480, aec_mode=False)
+
+    def process_frame_aec_prelinear(
+        self,
+        leveled_err_480: np.ndarray | Tensor,
+        leveled_echo_480: np.ndarray | Tensor,
+        leveled_far_480: np.ndarray | Tensor,
+        far_active: bool,
+        erle_db: float,
+    ) -> np.ndarray:
+        """Process one hop after Rust `LinearAec` + `RustInputLeveler.boost` (before `.restore`)."""
+        e_t = (
+            torch.from_numpy(leveled_echo_480.astype(np.float32, copy=False))
+            if isinstance(leveled_echo_480, np.ndarray)
+            else leveled_echo_480.detach().float().cpu()
+        )
+        f_t = (
+            torch.from_numpy(leveled_far_480.astype(np.float32, copy=False))
+            if isinstance(leveled_far_480, np.ndarray)
+            else leveled_far_480.detach().float().cpu()
+        )
+        e_buf = torch.cat([self.aec_prev_echo, e_t], dim=0)
+        self.aec_prev_echo.copy_(e_t)
+        se = torch.fft.rfft(e_buf * self.window, n=FFT_SIZE) * WNORM
+        self.aec_echo_hist_re[:-1].copy_(self.aec_echo_hist_re[1:].clone())
+        self.aec_echo_hist_im[:-1].copy_(self.aec_echo_hist_im[1:].clone())
+        self.aec_echo_hist_re[-1].copy_(se.real)
+        self.aec_echo_hist_im[-1].copy_(se.imag)
+
+        f_buf = torch.cat([self.aec_prev_far, f_t], dim=0)
+        self.aec_prev_far.copy_(f_t)
+        sf_spec = torch.fft.rfft(f_buf * self.window, n=FFT_SIZE) * WNORM
+        self.aec_far_hist_re[:-1].copy_(self.aec_far_hist_re[1:].clone())
+        self.aec_far_hist_im[:-1].copy_(self.aec_far_hist_im[1:].clone())
+        self.aec_far_hist_re[-1].copy_(sf_spec.real)
+        self.aec_far_hist_im[-1].copy_(sf_spec.imag)
+
+        self.aec_far_active_hist = self.aec_far_active_hist[1:] + [bool(far_active)]
+        self.aec_erle_hist = self.aec_erle_hist[1:] + [float(erle_db)]
+        return self._process_frame_core(leveled_err_480, aec_mode=True)
+
+    def process_aec_sequence(
+        self,
+        mic: np.ndarray,
+        far: np.ndarray,
+        bridge: RustLinearAecBridge | None = None,
+    ) -> np.ndarray:
+        """Run full bit-matched streaming AEC (`Rust LinearAec` + `InputLeveler` + M4 neural engine)."""
+        br = bridge if bridge is not None else RustLinearAecBridge()
+        lin = br.run_sequence(mic, far, apply_leveler=False)
+        n_hops = len(lin["far_active"])
+        out = np.zeros(n_hops * HOP_SIZE, dtype=np.float32)
+        self.reset()
+        for h in range(n_hops):
+            s = h * HOP_SIZE
+            err_b, echo_b, far_b = self.aec_leveler.boost(
+                lin["lin_err"][s : s + HOP_SIZE],
+                lin["echo_est"][s : s + HOP_SIZE],
+                lin["far_aligned"][s : s + HOP_SIZE],
+            )
+            y = self.process_frame_aec_prelinear(
+                err_b,
+                echo_b,
+                far_b,
+                bool(lin["far_active"][h]),
+                float(lin["erle_db"][h]),
+            )
+            out[s : s + HOP_SIZE] = self.aec_leveler.restore(y)
+        return out
+
+    def _process_frame_core(self, frame_480: np.ndarray | Tensor, aec_mode: bool) -> np.ndarray:
         if isinstance(frame_480, np.ndarray):
             x_in = torch.from_numpy(frame_480.astype(np.float32, copy=False))
         else:
@@ -803,6 +912,82 @@ class StreamingSuiteFilterV5:
             gain_full = scale * bin_mask * amp_full
             s_hat_re = s_hat_re + gain_full * (v_full * sh_re * harm_inv + nv_full * sn_re * noise_inv)
             s_hat_im = s_hat_im + gain_full * (v_full * sh_im * harm_inv + nv_full * sn_im * noise_inv)
+
+        if aec_mode and self.aec_enabled:
+            aec_idx = DF_ORDER - 1 - DF_LOOKAHEAD
+            if not self.aec_far_active_hist[aec_idx]:
+                self.aec_cross_ey_re.mul_(AEC_COH_ALPHA)
+                self.aec_cross_ey_im.mul_(AEC_COH_ALPHA)
+                self.aec_cross_ef_re.mul_(AEC_COH_ALPHA)
+                self.aec_cross_ef_im.mul_(AEC_COH_ALPHA)
+                self.aec_pow_e_ema.mul_(AEC_COH_ALPHA)
+                self.aec_pow_y_ema.mul_(AEC_COH_ALPHA)
+                self.aec_pow_f_ema.mul_(AEC_COH_ALPHA)
+                self.aec_gru_h.mul_(0.85)
+            else:
+                ey_re_spec = self.aec_echo_hist_re[aec_idx]
+                ey_im_spec = self.aec_echo_hist_im[aec_idx]
+                ef_re_spec = self.aec_far_hist_re[aec_idx]
+                ef_im_spec = self.aec_far_hist_im[aec_idx]
+
+                p_out_aec = s_hat_re * s_hat_re + s_hat_im * s_hat_im
+                p_y_aec = ey_re_spec * ey_re_spec + ey_im_spec * ey_im_spec
+                p_f_aec = ef_re_spec * ef_re_spec + ef_im_spec * ef_im_spec
+
+                e_out_aec = torch.matmul(p_out_aec, self.erb_fb)
+                e_y_aec = torch.matmul(p_y_aec, self.erb_fb)
+                e_f_aec = torch.matmul(p_f_aec, self.erb_fb)
+
+                sum_e = torch.matmul(px, self.erb_sum_fb)
+                sum_y = torch.matmul(p_y_aec, self.erb_sum_fb)
+                sum_f = torch.matmul(p_f_aec, self.erb_sum_fb)
+
+                cy_re_i = torch.matmul(sx_re * ey_re_spec + sx_im * ey_im_spec, self.erb_sum_fb)
+                cy_im_i = torch.matmul(sx_im * ey_re_spec - sx_re * ey_im_spec, self.erb_sum_fb)
+                cf_re_i = torch.matmul(sx_re * ef_re_spec + sx_im * ef_im_spec, self.erb_sum_fb)
+                cf_im_i = torch.matmul(sx_im * ef_re_spec - sx_re * ef_im_spec, self.erb_sum_fb)
+
+                oma = 1.0 - AEC_COH_ALPHA
+                self.aec_cross_ey_re = AEC_COH_ALPHA * self.aec_cross_ey_re + oma * cy_re_i
+                self.aec_cross_ey_im = AEC_COH_ALPHA * self.aec_cross_ey_im + oma * cy_im_i
+                self.aec_cross_ef_re = AEC_COH_ALPHA * self.aec_cross_ef_re + oma * cf_re_i
+                self.aec_cross_ef_im = AEC_COH_ALPHA * self.aec_cross_ef_im + oma * cf_im_i
+                self.aec_pow_e_ema = AEC_COH_ALPHA * self.aec_pow_e_ema + oma * sum_e
+                self.aec_pow_y_ema = AEC_COH_ALPHA * self.aec_pow_y_ema + oma * sum_y
+                self.aec_pow_f_ema = AEC_COH_ALPHA * self.aec_pow_f_ema + oma * sum_f
+
+                c_ey = (
+                    (self.aec_cross_ey_re.square() + self.aec_cross_ey_im.square())
+                    / (self.aec_pow_e_ema * self.aec_pow_y_ema + 1e-18)
+                ).clamp(0.0, 1.0)
+                c_ef = (
+                    (self.aec_cross_ef_re.square() + self.aec_cross_ef_im.square())
+                    / (self.aec_pow_e_ema * self.aec_pow_f_ema + 1e-18)
+                ).clamp(0.0, 1.0)
+
+                f_out = ((torch.log(e_out_aec + 1e-12) + 10.0) * 0.2).clamp(-3.0, 3.0)
+                f_ry = (torch.log((e_y_aec + 1e-12) / (e_out_aec + 1e-12)) * 0.25).clamp(-3.0, 3.0)
+                f_rf = (torch.log((e_f_aec + 1e-12) / (e_out_aec + 1e-12)) * 0.25).clamp(-3.0, 3.0)
+                f_re = (torch.log((e_out_aec + 1e-12) / (ex + 1e-12)) * 0.25).clamp(-3.0, 3.0)
+                f_erle = torch.tensor(
+                    [max(0.0, min(1.5, self.aec_erle_hist[aec_idx] * 0.04))], dtype=torch.float32
+                )
+
+                aec_feats = torch.cat([f_out, f_ry, f_rf, f_re, c_ey, c_ef, f_erle], dim=0)
+                ah = F.silu(F.linear(aec_feats, p["aec.in.w"], p["aec.in.b"]))
+                self.aec_gru_h = _gru_step(
+                    ah,
+                    self.aec_gru_h,
+                    p["aec.gru.w_ih_l0"],
+                    p["aec.gru.w_hh_l0"],
+                    p["aec.gru.b_ih_l0"],
+                    p["aec.gru.b_hh_l0"],
+                )
+                aec_raw = F.linear(self.aec_gru_h, p["aec.out.w"], p["aec.out.b"])
+                g_aec_erb = AEC_MIN_GAIN + (1.0 - AEC_MIN_GAIN) * torch.sigmoid(aec_raw)
+                g_aec_full = torch.matmul(g_aec_erb, self.erb_inv_fb)
+                s_hat_re = s_hat_re * g_aec_full
+                s_hat_im = s_hat_im * g_aec_full
 
         s_hat_c = torch.complex(s_hat_re, s_hat_im)
         time_frame = torch.fft.irfft(s_hat_c, n=FFT_SIZE) * (float(FFT_SIZE) * self.window)

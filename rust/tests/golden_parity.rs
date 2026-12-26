@@ -225,7 +225,11 @@ fn test_golden_parity_v6() {
 
 #[test]
 fn test_v6_soft_limiter_prevents_hot_clipping() {
-    for rel in ["../assets/trill_v6_m2.sflt", "../assets/trill_v6_m3.sflt"] {
+    for rel in [
+        "../assets/trill_v6_m2.sflt",
+        "../assets/trill_v6_m3.sflt",
+        "../assets/trill_v6_m4.sflt",
+    ] {
         let weights_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         assert!(
             weights_path.exists(),
@@ -568,5 +572,117 @@ fn test_golden_parity_m3_bwe_declip() {
             out_frame.iter().all(|v| v.is_finite()),
             "NaN PCM persistently poisoned M3 state at valid frame {t}"
         );
+    }
+}
+
+#[test]
+fn test_golden_parity_m4_aec() {
+    let m4_weights_path = Path::new("/tmp/ns-golden-m4/model_v6_m4.sflt");
+    if !m4_weights_path.exists() {
+        println!("skipping M4 golden parity: /tmp/ns-golden-m4/model_v6_m4.sflt not present");
+        return;
+    }
+    let m4_bytes = fs::read(m4_weights_path).expect("read m4 weights");
+    let mut engine = NsEngine::from_weights_bytes(&m4_bytes).expect("create m4 engine");
+    assert!(engine.has_aec(), "M4 engine must report has_aec() == true");
+
+    // 1. Single-mic legacy `process_frame` must be BIT-EXACT (0.0) with shipping M3.1!
+    let m3_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/trill_v6_m3.sflt");
+    let mut m3_engine =
+        NsEngine::from_weights_bytes(&fs::read(&m3_path).expect("read m3")).expect("create m3");
+    assert!(!m3_engine.has_aec(), "M3 engine must report has_aec() == false");
+    let mut in_frame = [0.0f32; HOP_LEN];
+    let mut out_m4 = [0.0f32; HOP_LEN];
+    let mut out_m3 = [0.0f32; HOP_LEN];
+    for t in 0..32 {
+        for i in 0..HOP_LEN {
+            let n = (t * HOP_LEN + i) as f32 / 48000.0;
+            in_frame[i] = 0.18 * (2.0 * std::f32::consts::PI * 210.0 * n).sin()
+                + 0.05 * (2.0 * std::f32::consts::PI * 840.0 * n).cos();
+        }
+        engine.process_frame(&in_frame, &mut out_m4);
+        m3_engine.process_frame(&in_frame, &mut out_m3);
+        assert!(out_m4.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            max_abs_err(&out_m4, &out_m3),
+            0.0,
+            "M4 single-mic process_frame drifted from M3.1 at hop {t}"
+        );
+    }
+    println!("SFLT v6 M4 single-mic legacy parity vs M3.1: 0.000e0 (bit-exact)");
+
+    // 2. Paired AEGV golden vectors (silent render, active nonlinear far-end, severe nonlinear double-talk)
+    for (label, fname) in [
+        ("silent render bypass", "golden_m4_silent_render.bin"),
+        ("active nonlinear far-end", "golden_m4_active_far.bin"),
+        ("severe nonlinear double-talk", "golden_m4_dt_jump.bin"),
+    ] {
+        let p = Path::new("/tmp/ns-golden-m4").join(fname);
+        assert!(p.exists(), "missing M4 golden vector: {}", p.display());
+        let raw = fs::read(&p).expect("read aegv");
+        assert_eq!(&raw[0..4], b"AEGV");
+        let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        assert_eq!(version, 6);
+        let num_frames = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let hop_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        assert_eq!(hop_len, HOP_LEN);
+        let n_pcm = num_frames * HOP_LEN;
+        let read_vec = |byte_off: usize| -> Vec<f32> {
+            raw[byte_off..byte_off + n_pcm * 4]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let mic = read_vec(24);
+        let far = read_vec(24 + n_pcm * 4);
+        let ref_out = read_vec(24 + 2 * n_pcm * 4);
+
+        engine.reset();
+        let mut out = vec![0.0f32; n_pcm];
+        let mut mic_f = [0.0f32; HOP_LEN];
+        let mut far_f = [0.0f32; HOP_LEN];
+        let mut out_f = [0.0f32; HOP_LEN];
+        for t in 0..num_frames {
+            mic_f.copy_from_slice(&mic[t * HOP_LEN..(t + 1) * HOP_LEN]);
+            far_f.copy_from_slice(&far[t * HOP_LEN..(t + 1) * HOP_LEN]);
+            engine.process_frame_aec(&mic_f, &far_f, &mut out_f);
+            assert!(out_f.iter().all(|v| v.is_finite()), "Non-finite output on M4 {label} frame {t}");
+            out[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_f);
+        }
+        let err = max_abs_err(&out, &ref_out);
+        println!("SFLT v6 M4 ({label}) max abs error vs PyTorch: {err:.3e}");
+        assert!(err < 1e-4, "M4 {label} parity failed: {err}");
+
+        // Verify reset() restores exact bit-identical AEC output
+        engine.reset();
+        let mut out2 = vec![0.0f32; n_pcm];
+        for t in 0..num_frames {
+            mic_f.copy_from_slice(&mic[t * HOP_LEN..(t + 1) * HOP_LEN]);
+            far_f.copy_from_slice(&far[t * HOP_LEN..(t + 1) * HOP_LEN]);
+            engine.process_frame_aec(&mic_f, &far_f, &mut out_f);
+            out2[t * HOP_LEN..(t + 1) * HOP_LEN].copy_from_slice(&out_f);
+        }
+        assert_eq!(max_abs_err(&out, &out2), 0.0, "M4 reset() not bit-identical on {label}");
+    }
+
+    // 3. Active NaN / Inf / extreme-finite injection on process_frame_aec
+    engine.reset();
+    let mut mic_f = [0.05f32; HOP_LEN];
+    let mut far_f = [0.04f32; HOP_LEN];
+    let mut out_f = [0.0f32; HOP_LEN];
+    for _ in 0..20 {
+        engine.process_frame_aec(&mic_f, &far_f, &mut out_f);
+    }
+    mic_f[5] = f32::NAN;
+    mic_f[6] = f32::INFINITY;
+    far_f[7] = f32::NEG_INFINITY;
+    far_f[8] = 1e30;
+    engine.process_frame_aec(&mic_f, &far_f, &mut out_f);
+    assert!(out_f.iter().all(|v| v.is_finite()), "NaN/Inf poisoned immediate AEC frame");
+    mic_f.fill(0.05);
+    far_f.fill(0.04);
+    for t in 0..100 {
+        engine.process_frame_aec(&mic_f, &far_f, &mut out_f);
+        assert!(out_f.iter().all(|v| v.is_finite()), "NaN/Inf poisoned AEC frame {t}");
     }
 }

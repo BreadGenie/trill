@@ -32,7 +32,8 @@ FLAG_ERB_BOOST = 1 << 0
 FLAG_SIGNED_EQ = 1 << 1
 FLAG_SPEAKER_FILM = 1 << 2
 FLAG_BWE_DECLIP = 1 << 3
-KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP
+FLAG_AEC = 1 << 4
+KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP | FLAG_AEC
 HEADER_SIZE = 64
 ALIGN_BYTES = 16
 
@@ -196,6 +197,19 @@ def _tensor_specs_for_flags(flags: int) -> List[Tuple[str, Tuple[int, ...], int]
                 ("bwe.out.b", (99,), DTYPE_FP32),
             ]
         )
+    if (flags & FLAG_AEC) != 0:
+        specs.extend(
+            [
+                ("aec.in.w", (64, 6 * NB_ERB + 1), DTYPE_FP16),
+                ("aec.in.b", (64,), DTYPE_FP32),
+                ("aec.gru.w_ih_l0", (192, 64), DTYPE_FP16),
+                ("aec.gru.w_hh_l0", (192, 64), DTYPE_FP16),
+                ("aec.gru.b_ih_l0", (192,), DTYPE_FP32),
+                ("aec.gru.b_hh_l0", (192,), DTYPE_FP32),
+                ("aec.out.w", (NB_ERB, 64), DTYPE_FP16),
+                ("aec.out.b", (NB_ERB,), DTYPE_FP32),
+            ]
+        )
     return specs
 
 
@@ -227,6 +241,7 @@ def load_v5_checkpoint(df3_zip: Path, ckpt_path: Path) -> SuiteFilterV5:
         max_eq_db = 12.0 if in_dim == (512 + 4 * NB_ERB) else 0.0
     speaker_film = "spk_film.fc1.weight" in sd
     bwe_declip = "declip_net.in_conv.weight" in sd and "bwe_head.in_proj.weight" in sd
+    enable_aec = "aec_head.in_proj.weight" in sd and "aec_head.out_proj.weight" in sd
     model = SuiteFilterV5.from_df3_zip(
         df3_zip,
         freeze_backbone=False,
@@ -234,6 +249,7 @@ def load_v5_checkpoint(df3_zip: Path, ckpt_path: Path) -> SuiteFilterV5:
         max_eq_db=max_eq_db,
         enable_speaker_film=speaker_film,
         enable_bwe_declip=bwe_declip,
+        enable_aec=enable_aec,
     )
     model.load_state_dict(sd, strict=True)
     model.eval()
@@ -257,6 +273,8 @@ def export_sflt_v5(
         flags |= FLAG_SPEAKER_FILM
     if model.bwe_declip_enabled:
         flags |= FLAG_BWE_DECLIP
+    if model.aec_enabled:
+        flags |= FLAG_AEC
     version = SFLT_VERSION_V6 if flags != 0 else SFLT_VERSION
     specs = _tensor_specs_for_flags(flags)
 
@@ -458,6 +476,151 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
     return engine
 
 
+def _set_conv_bn_from_fused(conv: torch.nn.Conv2d, bn: torch.nn.BatchNorm2d, w: Tensor, b: Tensor) -> None:
+    """Place fused (w, b) into Conv2d(bias=False) + BatchNorm2d(eval) with exact eps compensation."""
+    with torch.no_grad():
+        conv.weight.copy_(w)
+        if conv.bias is not None:
+            conv.bias.zero_()
+        bn.weight.fill_(1.0)
+        bn.bias.copy_(b)
+        bn.running_mean.zero_()
+        bn.running_var.fill_(1.0 - float(bn.eps))
+        bn.num_batches_tracked.zero_()
+
+
+def load_sflt_into_model(
+    bin_path: Path,
+    enable_aec: bool | None = None,
+    device: torch.device | str = "cpu",
+) -> SuiteFilterV5:
+    """Reconstruct a PyTorch `SuiteFilterV5` batch model directly from a shipping SFLT v5/v6 binary.
+
+    Preserves exact quantized weights (with eps-compensated identity BatchNorm2d in eval mode)
+    so Stage 2 training on top of frozen shipping `trill_v6_m3.sflt` has zero backbone drift.
+    """
+    st = load_exported_streaming(bin_path)
+    p = st.params
+    has_aec_in_file = "aec.in.w" in p and "aec.out.w" in p
+    use_aec = has_aec_in_file if enable_aec is None else bool(enable_aec)
+
+    model = SuiteFilterV5(
+        freeze_backbone=False,
+        enable_erb_boost=st.erb_boost_enabled,
+        max_eq_db=st.max_eq_db,
+        max_boost=st.max_boost,
+        enable_speaker_film=st.speaker_film_enabled,
+        enable_bwe_declip=st.bwe_declip_enabled,
+        enable_aec=use_aec,
+    )
+    enc = model.df3.enc
+    erb_dec = model.df3.erb_dec
+    df_dec = model.df3.df_dec
+    corr = model.correction
+
+    with torch.no_grad():
+        _set_conv_bn_from_fused(enc.erb_conv0[1], enc.erb_conv0[2], p["enc.erb_conv0.w"], p["enc.erb_conv0.b"])
+        for name in ("erb_conv1", "erb_conv2", "erb_conv3"):
+            blk = getattr(enc, name)
+            blk[0].weight.copy_(p[f"enc.{name}.dw"])
+            _set_conv_bn_from_fused(blk[1], blk[2], p[f"enc.{name}.pw"], p[f"enc.{name}.b"])
+
+        enc.df_conv0[1].weight.copy_(p["enc.df_conv0.dw"])
+        _set_conv_bn_from_fused(enc.df_conv0[2], enc.df_conv0[3], p["enc.df_conv0.pw"], p["enc.df_conv0.b"])
+        enc.df_conv1[0].weight.copy_(p["enc.df_conv1.dw"])
+        _set_conv_bn_from_fused(enc.df_conv1[1], enc.df_conv1[2], p["enc.df_conv1.pw"], p["enc.df_conv1.b"])
+
+        enc.df_fc_emb[0].weight.copy_(p["enc.df_fc_emb.w"].permute(0, 2, 1).contiguous())
+        enc.emb_gru.linear_in[0].weight.copy_(p["enc.emb_gru.linear_in.w"].permute(0, 2, 1).contiguous())
+        enc.emb_gru.gru.weight_ih_l0.copy_(p["enc.emb_gru.gru.w_ih_l0"])
+        enc.emb_gru.gru.weight_hh_l0.copy_(p["enc.emb_gru.gru.w_hh_l0"])
+        enc.emb_gru.gru.bias_ih_l0.copy_(p["enc.emb_gru.gru.b_ih_l0"])
+        enc.emb_gru.gru.bias_hh_l0.copy_(p["enc.emb_gru.gru.b_hh_l0"])
+        enc.emb_gru.linear_out[0].weight.copy_(p["enc.emb_gru.linear_out.w"].permute(0, 2, 1).contiguous())
+
+        erb_dec.emb_gru.linear_in[0].weight.copy_(p["erb_dec.emb_gru.linear_in.w"].permute(0, 2, 1).contiguous())
+        for lyr in (0, 1):
+            getattr(erb_dec.emb_gru.gru, f"weight_ih_l{lyr}").copy_(p[f"erb_dec.emb_gru.gru.w_ih_l{lyr}"])
+            getattr(erb_dec.emb_gru.gru, f"weight_hh_l{lyr}").copy_(p[f"erb_dec.emb_gru.gru.w_hh_l{lyr}"])
+            getattr(erb_dec.emb_gru.gru, f"bias_ih_l{lyr}").copy_(p[f"erb_dec.emb_gru.gru.b_ih_l{lyr}"])
+            getattr(erb_dec.emb_gru.gru, f"bias_hh_l{lyr}").copy_(p[f"erb_dec.emb_gru.gru.b_hh_l{lyr}"])
+        erb_dec.emb_gru.linear_out[0].weight.copy_(p["erb_dec.emb_gru.linear_out.w"].permute(0, 2, 1).contiguous())
+
+        for name in ("conv3p", "conv2p", "conv1p", "conv0p"):
+            blk = getattr(erb_dec, name)
+            _set_conv_bn_from_fused(blk[0], blk[1], p[f"erb_dec.{name}.w"], p[f"erb_dec.{name}.b"])
+        for name in ("convt3", "convt2", "convt1"):
+            blk = getattr(erb_dec, name)
+            blk[0].weight.copy_(p[f"erb_dec.{name}.dw"])
+            _set_conv_bn_from_fused(blk[1], blk[2], p[f"erb_dec.{name}.pw"], p[f"erb_dec.{name}.b"])
+        _set_conv_bn_from_fused(
+            erb_dec.conv0_out[0], erb_dec.conv0_out[1], p["erb_dec.conv0_out.w"], p["erb_dec.conv0_out.b"]
+        )
+
+        df_dec.df_convp[1].weight.copy_(p["df_dec.df_convp.dw"])
+        _set_conv_bn_from_fused(df_dec.df_convp[2], df_dec.df_convp[3], p["df_dec.df_convp.pw"], p["df_dec.df_convp.b"])
+        df_dec.df_gru.linear_in[0].weight.copy_(p["df_dec.df_gru.linear_in.w"].permute(0, 2, 1).contiguous())
+        for lyr in (0, 1):
+            getattr(df_dec.df_gru.gru, f"weight_ih_l{lyr}").copy_(p[f"df_dec.df_gru.gru.w_ih_l{lyr}"])
+            getattr(df_dec.df_gru.gru, f"weight_hh_l{lyr}").copy_(p[f"df_dec.df_gru.gru.w_hh_l{lyr}"])
+            getattr(df_dec.df_gru.gru, f"bias_ih_l{lyr}").copy_(p[f"df_dec.df_gru.gru.b_ih_l{lyr}"])
+            getattr(df_dec.df_gru.gru, f"bias_hh_l{lyr}").copy_(p[f"df_dec.df_gru.gru.b_hh_l{lyr}"])
+        df_dec.df_skip.weight.copy_(p["df_dec.df_skip.w"].permute(0, 2, 1).contiguous())
+        df_dec.df_out[0].weight.copy_(p["df_dec.df_out.w"].permute(0, 2, 1).contiguous())
+
+        corr.corr_in.weight.copy_(p["corr.in.w"])
+        corr.corr_in.bias.copy_(p["corr.in.b"])
+        corr.corr_gru.weight_ih_l0.copy_(p["corr.gru.w_ih_l0"])
+        corr.corr_gru.weight_hh_l0.copy_(p["corr.gru.w_hh_l0"])
+        corr.corr_gru.bias_ih_l0.copy_(p["corr.gru.b_ih_l0"])
+        corr.corr_gru.bias_hh_l0.copy_(p["corr.gru.b_hh_l0"])
+        corr.corr_out.weight.copy_(p["corr.out.w"])
+        corr.corr_out.bias.copy_(p["corr.out.b"])
+
+        if model.spk_film is not None and "spk.film.w1" in p:
+            model.spk_film.fc1.weight.copy_(p["spk.film.w1"])
+            model.spk_film.fc1.bias.copy_(p["spk.film.b1"])
+            model.spk_film.fc2.weight.copy_(p["spk.film.w2"])
+            model.spk_film.fc2.bias.copy_(p["spk.film.b2"])
+
+        if model.declip_net is not None and "declip.in.w" in p:
+            dn = model.declip_net
+            dn.in_conv.weight.copy_(p["declip.in.w"])
+            dn.in_conv.bias.copy_(p["declip.in.b"])
+            for bi, blk in enumerate(dn.blocks):
+                blk.dw.weight.copy_(p[f"declip.b{bi}.dw.w"])
+                blk.dw.bias.copy_(p[f"declip.b{bi}.dw.b"])
+                blk.pw.weight.copy_(p[f"declip.b{bi}.pw.w"])
+                blk.pw.bias.copy_(p[f"declip.b{bi}.pw.b"])
+            dn.out_conv.weight.copy_(p["declip.out.w"])
+            dn.out_conv.bias.copy_(p["declip.out.b"])
+
+        if model.bwe_head is not None and "bwe.in.w" in p:
+            bh = model.bwe_head
+            bh.in_proj.weight.copy_(p["bwe.in.w"])
+            bh.in_proj.bias.copy_(p["bwe.in.b"])
+            bh.gru.weight_ih_l0.copy_(p["bwe.gru.w_ih_l0"])
+            bh.gru.weight_hh_l0.copy_(p["bwe.gru.w_hh_l0"])
+            bh.gru.bias_ih_l0.copy_(p["bwe.gru.b_ih_l0"])
+            bh.gru.bias_hh_l0.copy_(p["bwe.gru.b_hh_l0"])
+            bh.out_proj.weight.copy_(p["bwe.out.w"])
+            bh.out_proj.bias.copy_(p["bwe.out.b"])
+
+        if model.aec_head is not None and has_aec_in_file:
+            ah = model.aec_head
+            ah.in_proj.weight.copy_(p["aec.in.w"])
+            ah.in_proj.bias.copy_(p["aec.in.b"])
+            ah.gru.weight_ih_l0.copy_(p["aec.gru.w_ih_l0"])
+            ah.gru.weight_hh_l0.copy_(p["aec.gru.w_hh_l0"])
+            ah.gru.bias_ih_l0.copy_(p["aec.gru.b_ih_l0"])
+            ah.gru.bias_hh_l0.copy_(p["aec.gru.b_hh_l0"])
+            ah.out_proj.weight.copy_(p["aec.out.w"])
+            ah.out_proj.bias.copy_(p["aec.out.b"])
+
+    model.eval()
+    return model.to(device)
+
+
 def export_golden_vectors(
     bin_path: Path,
     wav_path: Path,
@@ -499,6 +662,122 @@ def export_golden_vectors(
         "input_rms": float(np.sqrt(np.mean(inp * inp))),
         "output_rms": float(np.sqrt(np.mean(out * out))),
         "bytes": len(header) + len(extra) + inp.nbytes + out.nbytes,
+    }
+
+
+def export_sflt_append_aec(
+    base_sflt: Path,
+    aec_head: torch.nn.Module,
+    out_bin: Path,
+    out_json: Path | None = None,
+) -> Dict[str, object]:
+    """Append trained `AecResHead` (`FLAG_AEC`, 8 tensors) to an existing `0x0E` SFLT v6 binary.
+
+    Preserves the base M3.1 payload byte-for-byte (zero re-quantization drift).
+    """
+    base_data = base_sflt.read_bytes()
+    if len(base_data) < HEADER_SIZE:
+        raise ValueError("Base SFLT file too small")
+    hdr_fields = list(struct.unpack_from("<4sIIIIIIIIIIIIfII", base_data, 0))
+    magic, version = hdr_fields[0], hdr_fields[1]
+    base_num_tensors = int(hdr_fields[12])
+    base_flags = int(hdr_fields[14]) if version == SFLT_VERSION_V6 else 0
+    if magic != MAGIC_SFLT or version != SFLT_VERSION_V6:
+        raise ValueError(f"Expected SFLT v6 base binary, got magic={magic!r}, version={version}")
+    if (base_flags & FLAG_AEC) != 0:
+        raise ValueError("Base SFLT binary already has FLAG_AEC set")
+    new_flags = base_flags | FLAG_AEC
+    aec_specs = [
+        ("aec.in.w", (64, 6 * NB_ERB + 1), DTYPE_FP16, aec_head.in_proj.weight),
+        ("aec.in.b", (64,), DTYPE_FP32, aec_head.in_proj.bias),
+        ("aec.gru.w_ih_l0", (192, 64), DTYPE_FP16, aec_head.gru.weight_ih_l0),
+        ("aec.gru.w_hh_l0", (192, 64), DTYPE_FP16, aec_head.gru.weight_hh_l0),
+        ("aec.gru.b_ih_l0", (192,), DTYPE_FP32, aec_head.gru.bias_ih_l0),
+        ("aec.gru.b_hh_l0", (192,), DTYPE_FP32, aec_head.gru.bias_hh_l0),
+        ("aec.out.w", (NB_ERB, 64), DTYPE_FP16, aec_head.out_proj.weight),
+        ("aec.out.b", (NB_ERB,), DTYPE_FP32, aec_head.out_proj.bias),
+    ]
+    payload = bytearray(base_data[HEADER_SIZE:])
+    manifest_aec: List[Dict[str, object]] = []
+    for name, expected_shape, dtype_code, tensor in aec_specs:
+        t = tensor.detach().float().cpu().numpy()
+        if not np.isfinite(t).all():
+            raise ValueError(f"AEC tensor {name} contains non-finite values")
+        if tuple(t.shape) != expected_shape:
+            raise ValueError(f"AEC tensor {name} shape mismatch: {tuple(t.shape)} vs {expected_shape}")
+        rows, cols = _tensor_rows_cols(expected_shape)
+        _align_buf(payload)
+        offset = HEADER_SIZE + len(payload)
+        payload.extend(struct.pack("<IIII", dtype_code, rows, cols, 0))
+        _align_buf(payload)
+        if dtype_code == DTYPE_FP32:
+            payload.extend(t.astype("<f4").tobytes())
+        elif dtype_code == DTYPE_FP16:
+            payload.extend(t.astype("<f2").tobytes())
+        else:
+            raise ValueError(f"Unexpected AEC dtype {dtype_code}")
+        manifest_aec.append(
+            {
+                "name": name,
+                "shape": list(expected_shape),
+                "rows": rows,
+                "cols": cols,
+                "dtype": ["fp32", "fp16", "int8"][dtype_code],
+                "offset": offset,
+            }
+        )
+    hdr_fields[12] = base_num_tensors + len(aec_specs)
+    hdr_fields[14] = new_flags
+    new_header = struct.pack("<4sIIIIIIIIIIIIfII", *hdr_fields)
+    blob = bytes(new_header) + bytes(payload)
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    out_bin.write_bytes(blob)
+    gz_bytes = gzip.compress(blob, compresslevel=9)
+    meta: Dict[str, object] = {
+        "format": "SFLT",
+        "version": SFLT_VERSION_V6,
+        "flags": new_flags,
+        "base_sflt": str(base_sflt),
+        "total_tensors": int(hdr_fields[12]),
+        "raw_bytes": len(blob),
+        "gzip_bytes": len(gz_bytes),
+        "aec_tensors": manifest_aec,
+    }
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+MAGIC_AEGV = b"AEGV"
+AEGV_VERSION = 6
+
+
+def export_aec_golden_vectors(
+    bin_path: Path,
+    mic: np.ndarray,
+    far: np.ndarray,
+    out_path: Path,
+    num_frames: int,
+) -> Dict[str, object]:
+    """Export paired (mic, far -> expected out) AEC golden vector using exact Rust LinearAec + Python StreamingSuiteFilterV5."""
+    n_pcm = num_frames * HOP_SIZE
+    mic_f = np.asarray(mic[:n_pcm], dtype=np.float32).copy()
+    far_f = np.asarray(far[:n_pcm], dtype=np.float32).copy()
+    engine = load_exported_streaming(bin_path)
+    out = engine.process_aec_sequence(mic_f, far_f)
+    header = struct.pack("<4sIIIII", MAGIC_AEGV, AEGV_VERSION, num_frames, HOP_SIZE, SAMPLE_RATE, 0)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(
+        header + mic_f.astype("<f4").tobytes() + far_f.astype("<f4").tobytes() + out.astype("<f4").tobytes()
+    )
+    return {
+        "path": str(out_path),
+        "num_frames": num_frames,
+        "mic_rms": float(np.sqrt(np.mean(mic_f * mic_f))),
+        "far_rms": float(np.sqrt(np.mean(far_f * far_f))),
+        "out_rms": float(np.sqrt(np.mean(out * out))),
+        "bytes": len(header) + mic_f.nbytes + far_f.nbytes + out.nbytes,
     }
 
 

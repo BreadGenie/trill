@@ -1,0 +1,134 @@
+{
+  "n_per_bucket": 12,
+  "buckets": {
+    "far_only_linear": {
+      "linear_erle_db_mean": 20.06,
+      "m4_erle_db_mean": 58.82,
+      "m4_erle_db_p10": 37.78,
+      "m4_erle_db_median": 62.23
+    },
+    "far_only_nonlin": {
+      "linear_erle_db_mean": 12.39,
+      "m4_erle_db_mean": 51.96,
+      "m4_erle_db_p10": 43.42,
+      "m4_erle_db_median": 50.89
+    },
+    "far_only_jump": {
+      "linear_erle_db_mean": 8.16,
+      "m4_erle_db_mean": 25.63,
+      "m4_erle_db_p10": 7.01,
+      "m4_erle_db_median": 26.08
+    },
+    "dt_converged_linear": {
+      "mic_sisdr_mean": 6.06,
+      "lin_sisdr_mean": 11.94,
+      "m4_sisdr_vs_clean_mean": 14.42,
+      "m4_sisdr_vs_clean_p10": 5.93,
+      "m4_sisdr_vs_m3_mean": 14.52,
+      "gain_err_vs_m3_db_mean": -0.6,
+      "gain_err_vs_m3_db_abs_p90": 0.7,
+      "chop_gt6db_pct_mean": 8.13
+    },
+    "dt_coldstart_linear": {
+      "mic_sisdr_mean": 6.03,
+      "lin_sisdr_mean": 7.08,
+      "m4_sisdr_vs_clean_mean": 12.24,
+      "m4_sisdr_vs_clean_p10": 8.66,
+      "m4_sisdr_vs_m3_mean": 12.33,
+      "gain_err_vs_m3_db_mean": -0.73,
+      "gain_err_vs_m3_db_abs_p90": 1.14,
+      "chop_gt6db_pct_mean": 10.47
+    },
+    "severe_nonlin_dt": {
+      "mic_sisdr_mean": 1.07,
+      "lin_sisdr_mean": 3.8,
+      "m4_sisdr_vs_clean_mean": 7.47,
+      "m4_sisdr_vs_clean_p10": -4.58,
+      "m4_sisdr_vs_m3_mean": 7.58,
+      "gain_err_vs_m3_db_mean": 0.52,
+      "gain_err_vs_m3_db_abs_p90": 4.09,
+      "chop_gt6db_pct_mean": 7.22
+    },
+    "headphone_zero_echo": {
+      "mic_sisdr_mean": 98.65,
+      "lin_sisdr_mean": 16.06,
+      "m4_sisdr_vs_clean_mean": 17.33,
+      "m4_sisdr_vs_clean_p10": 11.33,
+      "m4_sisdr_vs_m3_mean": 18.16,
+      "gain_err_vs_m3_db_mean": -0.35,
+      "gain_err_vs_m3_db_abs_p90": 0.72,
+      "chop_gt6db_pct_mean": 3.89
+    },
+    "near_only_hangover": {
+      "mic_sisdr_mean": 20.01,
+      "lin_sisdr_mean": 21.65,
+      "m4_sisdr_vs_clean_mean": 16.86,
+      "m4_sisdr_vs_clean_p10": 8.44,
+      "m4_sisdr_vs_m3_mean": 26.05,
+      "gain_err_vs_m3_db_mean": -0.36,
+      "gain_err_vs_m3_db_abs_p90": 0.79,
+      "chop_gt6db_pct_mean": 5.14
+    }
+  },
+  "export_meta": {
+    "flags": 30,
+    "total_tensors": 119,
+    "raw_bytes": 3952640,
+    "gzip_bytes": 3644946
+  },
+  "speakers": {
+    "train": 1627,
+    "val_dev": 30,
+    "val_test": 30
+  },
+  "artifacts": {
+    "trill_v6_m4.sflt": {
+      "bytes": 3952640,
+      "sha256": "55d536fcedcbb72938819bccc1c2e5a7feac4f5d765bfb3207eb324e27d236f4",
+      "frozen_m3_payload_byte_identical": true
+    },
+    "trill_v6_m3.sflt": {
+      "bytes": 3872636,
+      "sha256": "57b20a629d3448fcc32217db82d87cf5adec6a10d9ce99954d6ea033c21409f8"
+    },
+    "trill_simd.wasm": {
+      "bytes": 180957,
+      "sha256": "817787e26df22f075c5c22f967554ee8ff6aab784cd6041aec5ce6504a51674e"
+    },
+    "trill_scalar.wasm": {
+      "bytes": 166279,
+      "sha256": "ee089b8a0af6c45e305b6ce86c8604602657c5a981de1c460db1ead8ee54d556"
+    }
+  },
+  "wasm_verification": {
+    "single_mic_legacy_parity_vs_m3_max_err": 0.0,
+    "simd_aegv_max_abs_err": {
+      "silent_render": 2.384e-07,
+      "active_far_nonlin": 8.568e-08,
+      "severe_nonlin_dt_aliased": 1.22e-07
+    },
+    "scalar_aegv_max_abs_err": {
+      "silent_render": 2.384e-07,
+      "active_far_nonlin": 7.544e-08,
+      "severe_nonlin_dt_aliased": 1.08e-07
+    },
+    "active_nan_inf_1e30_recovery_100_frames": "PASS",
+    "simd_full_pipeline_ms_with_delay_jump": {
+      "p50": 0.621,
+      "p95": 0.637,
+      "p99": 0.779,
+      "max": 0.862
+    },
+    "scalar_full_pipeline_ms_with_delay_jump": {
+      "p50": 1.817,
+      "p95": 1.911,
+      "p99": 2.024,
+      "max": 2.473
+    },
+    "simd_wasm_vs_gpu_eval_8_sample_buckets_snr_db_range": [
+      89.2,
+      129.9
+    ]
+  },
+  "methodology_notes": "Evaluated on 96 5-second synthetic room-impulse episodes (8 buckets x 12 clips) across 30 strictly unseen DNS4 speakers (train=1627, val_dev=30, val_test=30) with exact native Rust LinearAec + RustInputLeveler and export-quantized trill_v6_m4.sflt (0x1E, 119 tensors, frozen M3.1 payload). Real shipping trill_simd.wasm output matches the evaluated batch samples to 89.2..129.9 dB SNR (max abs diff 3.78e-8..2.83e-6). Real-room AECMOS and blinded listening validation remain pending; trill_v5.sflt remains the production default."
+}

@@ -9,8 +9,9 @@ pub const FLAG_ERB_BOOST: u32 = 1 << 0;
 pub const FLAG_SIGNED_EQ: u32 = 1 << 1;
 pub const FLAG_SPEAKER_FILM: u32 = 1 << 2;
 pub const FLAG_BWE_DECLIP: u32 = 1 << 3;
+pub const FLAG_AEC: u32 = 1 << 4;
 pub const KNOWN_V6_FLAGS: u32 =
-    FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP;
+    FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP | FLAG_AEC;
 pub const SPK_EMB_DIM: usize = 128;
 pub const FILM_TOTAL_DIM: usize = 1856;
 pub const DTYPE_FP32: u32 = 0;
@@ -88,6 +89,12 @@ pub struct BweDeclipWeights {
     pub bwe_out: LinearWeights,
 }
 
+pub struct AecResWeights {
+    pub aec_in: LinearWeights,
+    pub aec_gru: GruWeights,
+    pub aec_out: LinearWeights,
+}
+
 pub struct Weights {
     pub cfg: ModelConfig,
     pub erb_widths: Vec<u32>,
@@ -130,6 +137,7 @@ pub struct Weights {
     pub corr_out: LinearWeights,
     pub spk_film: Option<SpeakerFilmWeights>,
     pub bwe_declip: Option<BweDeclipWeights>,
+    pub aec_res: Option<AecResWeights>,
 }
 
 #[inline]
@@ -353,9 +361,11 @@ impl Weights {
 
         let has_speaker_film = (flags & FLAG_SPEAKER_FILM) != 0;
         let has_bwe_declip = (flags & FLAG_BWE_DECLIP) != 0;
+        let has_aec = (flags & FLAG_AEC) != 0;
         let expected_num_tensors = EXPECTED_NUM_TENSORS
             + if has_speaker_film { 4 } else { 0 }
-            + if has_bwe_declip { 32 } else { 0 };
+            + if has_bwe_declip { 32 } else { 0 }
+            + if has_aec { 8 } else { 0 };
         if sample_rate != EXPECTED_SR
             || fft_size != EXPECTED_FFT
             || hop_len != EXPECTED_HOP
@@ -496,6 +506,19 @@ impl Weights {
             None
         };
 
+        let aec_res = if has_aec {
+            let aec_in = cur.read_linear(64, 6 * nb_erb + 1)?;
+            let aec_gru = cur.read_gru(DTYPE_FP16, 64, 64)?;
+            let aec_out = cur.read_linear(nb_erb, 64)?;
+            Some(AecResWeights {
+                aec_in,
+                aec_gru,
+                aec_out,
+            })
+        } else {
+            None
+        };
+
         if cur.tensor_count != num_tensors || cur.pos != data.len() - HEADER_SIZE {
             return None;
         }
@@ -542,6 +565,7 @@ impl Weights {
             corr_out,
             spk_film,
             bwe_declip,
+            aec_res,
         })
     }
 }
