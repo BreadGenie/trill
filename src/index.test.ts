@@ -568,4 +568,182 @@ describe('AudioWorkletProcessor E2E', () => {
     expect(String(errMsg.message)).toContain('44100Hz')
     expect(String(errMsg.message)).toContain('48000Hz')
   })
+
+  it('enrolls speech with createSpeakerEnroller and rejects silence, short, or NaN PCM', async () => {
+    const wasmBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm))
+    const spkWeights = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.speakerEncoderWeights))
+    vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('.wasm') ? responseFor(wasmBytes) : responseFor(spkWeights),
+      ),
+    )
+
+    const { createSpeakerEnroller } = await loadSdk()
+    const enroller = await createSpeakerEnroller({ baseUrl: '/spk-test' })
+    expect(enroller.embeddingDim).toBe(128)
+
+    expect(() => enroller.enroll(new Float32Array(48000))).toThrow(/insufficient active speech/i)
+    expect(() => enroller.enroll(new Float32Array(4800).fill(0.1))).toThrow(/at least 0\.5 seconds/i)
+    const badPcm = synthesizeVoice(1, 0.2)
+    badPcm[100] = Number.NaN
+    expect(() => enroller.enroll(badPcm)).toThrow(/non-finite/i)
+
+    const emb = enroller.enroll(synthesizeVoice(1.5, 0.2))
+    expect(emb.length).toBe(128)
+    let normSq = 0
+    for (let i = 0; i < emb.length; i += 1) {
+      expect(Number.isFinite(emb[i])).toBe(true)
+      normSq += emb[i] * emb[i]
+    }
+    expect(Math.abs(Math.sqrt(normSq) - 1)).toBeLessThan(1e-4)
+    enroller.dispose()
+  })
+
+  it('acknowledges speaker embeddings on M2, rejects on v5/NaN without poisoning, and honors clear-during-init', async () => {
+    const wasmBytes = readFileSync(join(ASSETS_DIR, TRILL_ASSET_FILES.simdWasm))
+    const m2Weights = readFileSync(join(ASSETS_DIR, 'trill_v6_m2.sflt'))
+    const validEmb = new Float32Array(128)
+    validEmb[0] = 1
+
+    // 1. Default v5 weights must reject speaker embedding with ok=false.
+    {
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      const procV5 = new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: weightsBytes.slice().buffer,
+        },
+      })
+      await waitForProcessorEvent(messages)
+      procV5.port.onmessage?.({
+        data: { type: 'set-speaker-embedding', requestId: 1, embedding: validEmb },
+      })
+      const res = messages.find((m) => m.type === 'speaker-embedding-result' && m.requestId === 1)
+      expect(res?.ok).toBe(false)
+      expect(res?.active).toBe(false)
+      procV5.port.onmessage?.({ data: { type: 'dispose' } })
+    }
+
+    // 2. M2 weights: clear sent during async init overrides initialSpeakerEmbedding; NaN rejects without poisoning.
+    {
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      const procM2 = new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: m2Weights.slice().buffer,
+          speakerEmbedding: validEmb,
+        },
+      })
+      // Immediately clear before ready resolves -> must override initialSpeakerEmbedding!
+      procM2.port.onmessage?.({
+        data: { type: 'set-speaker-embedding', requestId: 2, embedding: null },
+      })
+      await waitForProcessorEvent(messages)
+      const clearRes = messages.find(
+        (m) => m.type === 'speaker-embedding-result' && m.requestId === 2,
+      )
+      expect(clearRes?.ok).toBe(true)
+      expect(clearRes?.active).toBe(false)
+
+      // Set valid embedding -> acks ok=true, active=true
+      procM2.port.onmessage?.({
+        data: { type: 'set-speaker-embedding', requestId: 3, embedding: validEmb },
+      })
+      const okRes = messages.find((m) => m.type === 'speaker-embedding-result' && m.requestId === 3)
+      expect(okRes?.ok).toBe(true)
+      expect(okRes?.active).toBe(true)
+
+      // Attempt NaN replacement -> rejects ok=false, clears stale speaker, audio stays finite
+      const nanEmb = new Float32Array(128)
+      nanEmb[0] = Number.NaN
+      procM2.port.onmessage?.({
+        data: { type: 'set-speaker-embedding', requestId: 4, embedding: nanEmb },
+      })
+      const badRes = messages.find(
+        (m) => m.type === 'speaker-embedding-result' && m.requestId === 4,
+      )
+      expect(badRes?.ok).toBe(false)
+      expect(badRes?.active).toBe(false)
+
+      const out = runThroughBlocks(procM2, synthesizeVoice(0.5, 0.2))
+      for (let i = 0; i < out.length; i += 1) {
+        expect(Number.isFinite(out[i])).toBe(true)
+      }
+      procM2.port.onmessage?.({ data: { type: 'dispose' } })
+    }
+
+    // 3. Invalid initial speakerEmbedding (v5 weights or NaN on M2) must fail initialization (not emit ready).
+    {
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: weightsBytes.slice().buffer,
+          speakerEmbedding: validEmb,
+        },
+      })
+      const evt = await waitForProcessorEvent(messages)
+      expect(evt.type).toBe('error')
+      expect(String(evt.message)).toMatch(/initial speaker embedding rejected/i)
+    }
+    {
+      const { ProcessorCtor, messages } = loadProcessorInVm(48000)
+      const nanEmb = new Float32Array(128)
+      nanEmb[0] = Number.NaN
+      new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: m2Weights.slice().buffer,
+          speakerEmbedding: nanEmb,
+        },
+      })
+      const evt = await waitForProcessorEvent(messages)
+      expect(evt.type).toBe('error')
+      expect(String(evt.message)).toMatch(/initial speaker embedding rejected/i)
+    }
+
+    // 4. Pending setSpeakerEmbedding request must reject when worklet initialization fails.
+    {
+      const { ProcessorCtor, messages } = loadProcessorInVm(44100)
+      const procBadSr = new ProcessorCtor({
+        processorOptions: {
+          wasmBytes: wasmBytes.slice().buffer,
+          weightsBytes: m2Weights.slice().buffer,
+        },
+      })
+      procBadSr.port.onmessage?.({
+        data: { type: 'set-speaker-embedding', requestId: 9, embedding: validEmb },
+      })
+      const evt = await waitForProcessorEvent(messages)
+      expect(evt.type).toBe('error')
+      const res = messages.find((m) => m.type === 'speaker-embedding-result' && m.requestId === 9)
+      expect(res?.ok).toBe(false)
+    }
+
+    // 5. Public SDK setSpeakerEmbedding promise rejects on ready failure instead of hanging.
+    {
+      vi.spyOn(WebAssembly, 'validate').mockReturnValue(true)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) =>
+          url.endsWith('.wasm') ? responseFor(wasmBytes) : responseFor(weightsBytes),
+        ),
+      )
+      const { createTrillWorklet } = await loadSdk()
+      const handle = await createTrillWorklet(makeStreamContext().context, {
+        baseUrl: '/init-err-test',
+        speakerEmbedding: validEmb,
+      })
+      const setterPromise = handle.setSpeakerEmbedding(validEmb)
+      const instance = FakeAudioWorkletNode.instances.at(-1)!
+      instance.port.emitMessage({ type: 'error', message: 'Initial speaker embedding rejected' })
+      await expect(handle.ready).rejects.toThrow(/initial speaker embedding rejected/i)
+      await expect(setterPromise).rejects.toThrow(/initial speaker embedding rejected/i)
+      await expect(handle.setSpeakerEmbedding(validEmb)).rejects.toThrow(
+        /initial speaker embedding rejected/i,
+      )
+    }
+  })
 })

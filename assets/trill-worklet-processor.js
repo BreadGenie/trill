@@ -75,6 +75,9 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
     this.inWasmView = null
     this.outWasmView = null
     this.leveler = null
+    this.hasPendingSpeakerEmbedding = false
+    this.pendingSpeakerEmbedding = null
+    this.pendingSpeakerRequestId = null
 
     this.inRing = new Float32Array(RING_CAPACITY)
     this.outRing = new Float32Array(RING_CAPACITY)
@@ -96,17 +99,100 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
         this.reset()
         return
       }
+      if (data.type === 'set-speaker-embedding') {
+        this.setSpeakerEmbedding(data.embedding, data.requestId)
+        return
+      }
       if (data.type === 'init') {
-        this.initialize(data.wasmBytes, data.weightsBytes)
+        this.initialize(data.wasmBytes, data.weightsBytes, data.speakerEmbedding)
       }
     }
 
     if (opts.wasmBytes && opts.weightsBytes) {
-      this.initialize(opts.wasmBytes, opts.weightsBytes)
+      this.initialize(opts.wasmBytes, opts.weightsBytes, opts.speakerEmbedding)
     }
   }
 
-  async initialize(rawWasm, rawWeights) {
+  postSpeakerResult(requestId, ok, active, error) {
+    if (requestId === undefined || requestId === null) return
+    this.port.postMessage({
+      type: 'speaker-embedding-result',
+      requestId,
+      ok,
+      active,
+      ...(error ? { error } : {}),
+    })
+  }
+
+  setSpeakerEmbedding(rawEmb, requestId) {
+    if (this.disposed) {
+      this.postSpeakerResult(requestId, false, false, 'Trill worklet has been disposed')
+      return
+    }
+    if (!this.ready || !this.engine || !this.exports) {
+      if (this.hasPendingSpeakerEmbedding && this.pendingSpeakerRequestId !== null) {
+        this.postSpeakerResult(
+          this.pendingSpeakerRequestId,
+          false,
+          false,
+          'Superseded by a newer speaker embedding update',
+        )
+      }
+      this.hasPendingSpeakerEmbedding = true
+      this.pendingSpeakerEmbedding = rawEmb ?? null
+      this.pendingSpeakerRequestId = requestId ?? null
+      return
+    }
+    if (!rawEmb) {
+      if (typeof this.exports.ns_clear_speaker_embedding === 'function') {
+        this.exports.ns_clear_speaker_embedding(this.engine)
+      }
+      this.postSpeakerResult(requestId, true, false)
+      return true
+    }
+    const emb = rawEmb instanceof Float32Array ? rawEmb : new Float32Array(rawEmb)
+    if (emb.length === 0 || typeof this.exports.ns_set_speaker_embedding !== 'function') {
+      if (typeof this.exports.ns_clear_speaker_embedding === 'function') {
+        this.exports.ns_clear_speaker_embedding(this.engine)
+      }
+      this.postSpeakerResult(
+        requestId,
+        false,
+        false,
+        'WASM engine does not support speaker embeddings',
+      )
+      return false
+    }
+    const byteLen = emb.length * 4
+    const ptr = this.exports.alloc(byteLen)
+    if (!ptr) {
+      if (typeof this.exports.ns_clear_speaker_embedding === 'function') {
+        this.exports.ns_clear_speaker_embedding(this.engine)
+      }
+      this.postSpeakerResult(requestId, false, false, 'Failed to allocate WASM embedding buffer')
+      return false
+    }
+    new Float32Array(this.exports.memory.buffer, ptr, emb.length).set(emb)
+    const ok = this.exports.ns_set_speaker_embedding(this.engine, ptr, emb.length) === 1
+    this.exports.dealloc(ptr, byteLen)
+    this.syncViews()
+    if (!ok) {
+      if (typeof this.exports.ns_clear_speaker_embedding === 'function') {
+        this.exports.ns_clear_speaker_embedding(this.engine)
+      }
+      this.postSpeakerResult(
+        requestId,
+        false,
+        false,
+        'Engine rejected speaker embedding (invalid values/norm or model lacks FLAG_SPEAKER_FILM)',
+      )
+      return false
+    }
+    this.postSpeakerResult(requestId, true, true)
+    return true
+  }
+
+  async initialize(rawWasm, rawWeights, initialSpeakerEmbedding) {
     if (this.disposed || this.initializing || this.ready) return
     const wasmBytes = toUint8Array(rawWasm)
     const weightsBytes = toUint8Array(rawWeights)
@@ -153,6 +239,21 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
       this.syncViews()
       this.resetRings()
       this.ready = true
+      if (this.hasPendingSpeakerEmbedding) {
+        const emb = this.pendingSpeakerEmbedding
+        const reqId = this.pendingSpeakerRequestId
+        this.hasPendingSpeakerEmbedding = false
+        this.pendingSpeakerEmbedding = null
+        this.pendingSpeakerRequestId = null
+        this.setSpeakerEmbedding(emb, reqId)
+      } else if (initialSpeakerEmbedding) {
+        const applied = this.setSpeakerEmbedding(initialSpeakerEmbedding, null)
+        if (!applied) {
+          throw new Error(
+            'Initial speaker embedding rejected (invalid values/norm or model lacks FLAG_SPEAKER_FILM)',
+          )
+        }
+      }
       this.port.postMessage({
         type: 'ready',
         modelDetails: {
@@ -162,10 +263,27 @@ class TrillNoiseSuppressionProcessor extends AudioWorkletProcessor {
         },
       })
     } catch (err) {
+      const msg = err && err.message ? String(err.message) : 'Failed to initialize WASM engine'
+      this.ready = false
+      if (this.exports && this.engine) {
+        if (this.inPtr) this.exports.dealloc(this.inPtr, this.frameSize * 4)
+        if (this.outPtr) this.exports.dealloc(this.outPtr, this.frameSize * 4)
+        this.exports.ns_destroy(this.engine)
+        this.engine = 0
+        this.inPtr = 0
+        this.outPtr = 0
+      }
       this.port.postMessage({
         type: 'error',
-        message: err && err.message ? String(err.message) : 'Failed to initialize WASM engine',
+        message: msg,
       })
+      if (this.hasPendingSpeakerEmbedding) {
+        const reqId = this.pendingSpeakerRequestId
+        this.hasPendingSpeakerEmbedding = false
+        this.pendingSpeakerEmbedding = null
+        this.pendingSpeakerRequestId = null
+        this.postSpeakerResult(reqId, false, false, msg)
+      }
     } finally {
       this.initializing = false
     }

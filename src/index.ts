@@ -5,6 +5,7 @@ export const TRILL_ASSET_FILES = {
   simdWasm: 'trill_simd.wasm',
   scalarWasm: 'trill_scalar.wasm',
   weights: 'trill_v5.sflt',
+  speakerEncoderWeights: 'trill_spkenc.sflt',
 } as const
 
 const DEFAULT_BASE_URL = '/trill'
@@ -22,6 +23,8 @@ export interface AudioWorkletCapableContext extends BaseAudioContext {
 export interface TrillWorkletOptions {
   baseUrl?: string
   moduleUrl?: string
+  weightsFile?: string
+  speakerEmbedding?: Float32Array | null
   bypassUntilReady?: boolean
   readyTimeoutMs?: number
 }
@@ -42,7 +45,20 @@ export interface TrillWorkletHandle {
   ready: Promise<TrillWorkletReadyMessage>
   moduleUrl: string
   processorName: string
+  setSpeakerEmbedding(embedding: Float32Array | null): Promise<void>
   reset(): void
+  dispose(): void
+}
+
+export interface TrillSpeakerEnrollerOptions {
+  baseUrl?: string
+  wasmUrl?: string
+  weightsUrl?: string
+}
+
+export interface TrillSpeakerEnroller {
+  readonly embeddingDim: number
+  enroll(pcm48k: Float32Array): Float32Array
   dispose(): void
 }
 
@@ -176,10 +192,12 @@ export async function createTrillWorklet(
   const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
   const bypassUntilReady = options.bypassUntilReady ?? true
 
+  const weightsFile = options.weightsFile ?? TRILL_ASSET_FILES.weights
+
   const [, wasmBytes, weightsBytes] = await Promise.all([
     addModuleOnce(context, moduleUrl),
     fetchBinaryOnce(`${assetBaseUrl}/${wasmFile}`),
-    fetchBinaryOnce(`${assetBaseUrl}/${TRILL_ASSET_FILES.weights}`),
+    fetchBinaryOnce(`${assetBaseUrl}/${weightsFile}`),
   ])
 
   const node = new AudioWorkletNode(context, TRILL_PROCESSOR_NAME, {
@@ -191,21 +209,148 @@ export async function createTrillWorklet(
     processorOptions: {
       wasmBytes: cloneToArrayBuffer(wasmBytes),
       weightsBytes: cloneToArrayBuffer(weightsBytes),
+      speakerEmbedding: options.speakerEmbedding ? new Float32Array(options.speakerEmbedding) : null,
       bypassUntilReady,
     },
   })
 
+  let nextSpeakerReqId = 1
+  const pendingSpeakerReqs = new Map<
+    number,
+    { resolve: () => void; reject: (err: Error) => void }
+  >()
+  const onSpeakerResult = (event: MessageEvent) => {
+    const data: unknown = event.data
+    if (!data || typeof data !== 'object' || !('type' in data)) return
+    if (data.type !== 'speaker-embedding-result') return
+    const res = data as { requestId?: number; ok?: boolean; error?: string }
+    if (typeof res.requestId !== 'number') return
+    const pending = pendingSpeakerReqs.get(res.requestId)
+    if (!pending) return
+    pendingSpeakerReqs.delete(res.requestId)
+    if (res.ok) {
+      pending.resolve()
+    } else {
+      pending.reject(new Error(res.error || 'Speaker embedding update failed'))
+    }
+  }
+  node.port.addEventListener('message', onSpeakerResult)
+
+  const ready = waitForReady(node, readyTimeoutMs)
+  let initError: Error | null = null
+  ready.catch((err) => {
+    initError = err instanceof Error ? err : new Error(String(err))
+    for (const [, pending] of pendingSpeakerReqs) {
+      pending.reject(initError)
+    }
+    pendingSpeakerReqs.clear()
+  })
+
   return {
     node,
-    ready: waitForReady(node, readyTimeoutMs),
+    ready,
     moduleUrl,
     processorName: TRILL_PROCESSOR_NAME,
+    setSpeakerEmbedding(embedding: Float32Array | null): Promise<void> {
+      if (initError) {
+        return Promise.reject(initError)
+      }
+      const requestId = nextSpeakerReqId++
+      return new Promise<void>((resolve, reject) => {
+        pendingSpeakerReqs.set(requestId, { resolve, reject })
+        node.port.postMessage({
+          type: 'set-speaker-embedding',
+          requestId,
+          embedding: embedding ? new Float32Array(embedding) : null,
+        })
+      })
+    },
     reset() {
       node.port.postMessage({ type: 'reset' })
     },
     dispose() {
+      node.port.removeEventListener('message', onSpeakerResult)
+      for (const [, pending] of pendingSpeakerReqs) {
+        pending.reject(new Error('Trill worklet disposed before speaker embedding update completed'))
+      }
+      pendingSpeakerReqs.clear()
       node.port.postMessage({ type: 'dispose' })
       node.disconnect()
+    },
+  }
+}
+
+export async function createSpeakerEnroller(
+  options: TrillSpeakerEnrollerOptions = {},
+): Promise<TrillSpeakerEnroller> {
+  const baseUrl = normalizeBaseUrl(options.baseUrl ?? DEFAULT_BASE_URL)
+  const wasmFile = supportsWasmSimd() ? TRILL_ASSET_FILES.simdWasm : TRILL_ASSET_FILES.scalarWasm
+  const wasmUrl = options.wasmUrl ?? `${baseUrl}/${wasmFile}`
+  const weightsUrl = options.weightsUrl ?? `${baseUrl}/${TRILL_ASSET_FILES.speakerEncoderWeights}`
+
+  const [wasmBytes, weightsBytes] = await Promise.all([
+    fetchBinaryOnce(wasmUrl),
+    fetchBinaryOnce(weightsUrl),
+  ])
+
+  const { instance } = await WebAssembly.instantiate(cloneToArrayBuffer(wasmBytes), {})
+  const ex = instance.exports as unknown as {
+    memory: WebAssembly.Memory
+    alloc(n: number): number
+    dealloc(ptr: number, n: number): void
+    spk_create(ptr: number, len: number): number
+    spk_destroy(handle: number): void
+    spk_emb_dim(): number
+    spk_enroll_pcm(handle: number, pcmPtr: number, nSamples: number, outPtr: number): number
+  }
+
+  const wPtr = ex.alloc(weightsBytes.length)
+  if (!wPtr) throw new Error('Failed to allocate WASM speaker encoder weights buffer')
+  new Uint8Array(ex.memory.buffer, wPtr, weightsBytes.length).set(weightsBytes)
+  const handle = ex.spk_create(wPtr, weightsBytes.length)
+  ex.dealloc(wPtr, weightsBytes.length)
+  if (!handle) throw new Error('spk_create rejected speaker encoder weights')
+
+  const embeddingDim = ex.spk_emb_dim()
+  let disposed = false
+
+  return {
+    embeddingDim,
+    enroll(pcm48k: Float32Array): Float32Array {
+      if (disposed) throw new Error('Speaker enroller has been disposed')
+      if (pcm48k.length < 24_000) {
+        throw new Error('Enrollment PCM audio must be at least 0.5 seconds (24000 samples at 48 kHz)')
+      }
+      for (let i = 0; i < pcm48k.length; i += 1) {
+        if (!Number.isFinite(pcm48k[i])) {
+          throw new Error('Enrollment PCM audio contains non-finite samples')
+        }
+      }
+      const pcmByteLen = pcm48k.length * 4
+      const outByteLen = embeddingDim * 4
+      const pcmPtr = ex.alloc(pcmByteLen)
+      const outPtr = ex.alloc(outByteLen)
+      if (!pcmPtr || !outPtr) {
+        if (pcmPtr) ex.dealloc(pcmPtr, pcmByteLen)
+        if (outPtr) ex.dealloc(outPtr, outByteLen)
+        throw new Error('Failed to allocate WASM enrollment buffers')
+      }
+      try {
+        new Float32Array(ex.memory.buffer, pcmPtr, pcm48k.length).set(pcm48k)
+        const ok = ex.spk_enroll_pcm(handle, pcmPtr, pcm48k.length, outPtr)
+        if (!ok) {
+          throw new Error('Speaker enrollment rejected audio (insufficient active speech energy)')
+        }
+        return new Float32Array(new Float32Array(ex.memory.buffer, outPtr, embeddingDim))
+      } finally {
+        ex.dealloc(pcmPtr, pcmByteLen)
+        ex.dealloc(outPtr, outByteLen)
+      }
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      ex.spk_destroy(handle)
     },
   }
 }

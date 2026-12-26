@@ -18,12 +18,15 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+pub mod bwe_declip;
 pub mod engine;
 pub mod fft;
 pub mod math;
 pub mod simd;
+pub mod speaker_encoder;
 pub mod wasm_api;
 pub mod weights;
 
 pub use engine::{NsEngine, HOP_LEN, SAMPLE_RATE};
+pub use speaker_encoder::{SpkEncoder, SPK_EMB_DIM};
 pub use weights::{ModelConfig, Weights};

@@ -6,6 +6,22 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from .bwe_declip import (
+    BWE_HIDDEN,
+    BWE_MAX_AMP,
+    BWE_OUT_DIM,
+    BWE_RMS_WIN,
+    DECLIP_CHANNELS,
+    DECLIP_CTX_WIN,
+    DECLIP_DILATIONS,
+    DECLIP_ENV_WIN,
+    DECLIP_FLAT_WIN,
+    DECLIP_KERNEL,
+    DECLIP_MAX_DELTA,
+    PRNG_DEFAULT_SEED,
+    build_bin_ramp,
+    continuous_prng_noise,
+)
 from .df3_dsp import (
     CONV_LOOKAHEAD,
     DF_LOOKAHEAD,
@@ -26,7 +42,7 @@ from .df3_dsp import (
     erb_widths,
     vorbis_window,
 )
-from .model import SuiteFilterV5
+from .model import FILM_SCALE, FILM_TAPS, FILM_TOTAL_DIM, SuiteFilterV5
 
 
 def _conv_bn_fold(conv: torch.nn.Conv2d, bn: torch.nn.BatchNorm2d) -> Tuple[Tensor, Tensor]:
@@ -132,6 +148,32 @@ def extract_fused_params(model: SuiteFilterV5) -> Dict[str, Tensor]:
     p["corr.gru.b_hh_l0"] = corr.corr_gru.bias_hh_l0.detach().float().contiguous()
     p["corr.out.w"] = corr.corr_out.weight.detach().float().contiguous()
     p["corr.out.b"] = corr.corr_out.bias.detach().float().contiguous()
+    if model.spk_film is not None:
+        p["spk.film.w1"] = model.spk_film.fc1.weight.detach().float().contiguous()
+        p["spk.film.b1"] = model.spk_film.fc1.bias.detach().float().contiguous()
+        p["spk.film.w2"] = model.spk_film.fc2.weight.detach().float().contiguous()
+        p["spk.film.b2"] = model.spk_film.fc2.bias.detach().float().contiguous()
+    if model.declip_net is not None and model.bwe_head is not None:
+        dn = model.declip_net
+        p["declip.in.w"] = dn.in_conv.weight.detach().float().contiguous()
+        p["declip.in.b"] = dn.in_conv.bias.detach().float().contiguous()
+        for bi, blk in enumerate(dn.blocks):
+            p[f"declip.b{bi}.dw.w"] = blk.dw.weight.detach().float().contiguous()
+            p[f"declip.b{bi}.dw.b"] = blk.dw.bias.detach().float().contiguous()
+            p[f"declip.b{bi}.pw.w"] = blk.pw.weight.detach().float().contiguous()
+            p[f"declip.b{bi}.pw.b"] = blk.pw.bias.detach().float().contiguous()
+        p["declip.out.w"] = dn.out_conv.weight.detach().float().contiguous()
+        p["declip.out.b"] = dn.out_conv.bias.detach().float().contiguous()
+
+        bh = model.bwe_head
+        p["bwe.in.w"] = bh.in_proj.weight.detach().float().contiguous()
+        p["bwe.in.b"] = bh.in_proj.bias.detach().float().contiguous()
+        p["bwe.gru.w_ih_l0"] = bh.gru.weight_ih_l0.detach().float().contiguous()
+        p["bwe.gru.w_hh_l0"] = bh.gru.weight_hh_l0.detach().float().contiguous()
+        p["bwe.gru.b_ih_l0"] = bh.gru.bias_ih_l0.detach().float().contiguous()
+        p["bwe.gru.b_hh_l0"] = bh.gru.bias_hh_l0.detach().float().contiguous()
+        p["bwe.out.w"] = bh.out_proj.weight.detach().float().contiguous()
+        p["bwe.out.b"] = bh.out_proj.bias.detach().float().contiguous()
     return p
 
 
@@ -163,7 +205,12 @@ def _pw_bn_relu(x_cf: Tensor, pw: Tensor, b: Tensor) -> Tensor:
 
 
 class StreamingSuiteFilterV5:
-    def __init__(self, params: Dict[str, Tensor], widths: np.ndarray | None = None):
+    def __init__(
+        self,
+        params: Dict[str, Tensor],
+        widths: np.ndarray | None = None,
+        enable_erb_boost: bool | None = None,
+    ):
         self.params = {k: v.detach().float().cpu().contiguous() for k, v in params.items()}
         self.widths = (
             erb_widths(SAMPLE_RATE, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS).astype(np.int64)
@@ -182,16 +229,74 @@ class StreamingSuiteFilterV5:
             idx = torch.arange(fade_len + 1, dtype=torch.float32)
             taper[80:] = 0.5 * (1.0 + torch.cos(math.pi * idx / float(fade_len)))
         self.w_taper = taper
-        self.max_atten = 0.75
+        corr_out_dim = int(self.params["corr.out.b"].shape[0])
+        inferred_boost = corr_out_dim == (3 * NB_ERB + 2 * NB_DF)
+        self.erb_boost_enabled = inferred_boost if enable_erb_boost is None else bool(enable_erb_boost)
+        corr_in_dim = int(self.params["corr.in.w"].shape[1])
+        self.signed_eq_enabled = self.erb_boost_enabled and (corr_in_dim == 512 + 4 * NB_ERB)
+        self.max_atten = 0.85 if self.erb_boost_enabled else 0.75
         self.max_recover = 0.20
+        self.max_boost = 0.0 if self.signed_eq_enabled else (1.5 if self.erb_boost_enabled else 0.0)
+        self.max_eq_db = 12.0 if self.signed_eq_enabled else 0.0
+        self.mic_tilt_alpha = 0.04
+        self.eq_smooth_alpha = 0.85
         self.max_cplx_scale = 0.15
         self.lookahead = CONV_LOOKAHEAD
+        self.speaker_film_enabled = "spk.film.w1" in self.params
+        self.bwe_declip_enabled = "declip.in.w" in self.params and "bwe.in.w" in self.params
+        self.bwe_mask_8k = build_bin_ramp(3350.0, 3850.0)
+        self.bwe_mask_16k = build_bin_ramp(7100.0, 7700.0)
+        self.bwe_trim_mask = build_bin_ramp(3500.0, 4000.0)
+        self.film_cache: Dict[str, Tuple[Tensor, Tensor]] | None = None
         self.reset()
+
+    def set_speaker_embedding(self, spk_emb: np.ndarray | Tensor | None) -> bool:
+        if spk_emb is None:
+            self.film_cache = None
+            return True
+        if not self.speaker_film_enabled:
+            self.film_cache = None
+            return False
+        if isinstance(spk_emb, np.ndarray):
+            emb = torch.from_numpy(spk_emb.astype(np.float32, copy=False))
+        else:
+            emb = spk_emb.detach().float().cpu()
+        emb = emb.reshape(-1)
+        if emb.numel() != 128 or not bool(torch.isfinite(emb).all().item()):
+            self.film_cache = None
+            return False
+        norm_sq = float(emb.pow(2).sum().item())
+        if not math.isfinite(norm_sq) or norm_sq < 0.01 or norm_sq > 100.0:
+            self.film_cache = None
+            return False
+        emb = emb / math.sqrt(norm_sq)
+        p = self.params
+        h = F.silu(F.linear(emb, p["spk.film.w1"], p["spk.film.b1"]))
+        raw = F.linear(h, p["spk.film.w2"], p["spk.film.b2"])
+        g = 1.0 + FILM_SCALE * torch.tanh(raw[:FILM_TOTAL_DIM])
+        b = FILM_SCALE * torch.tanh(raw[FILM_TOTAL_DIM:])
+        cache: Dict[str, Tuple[Tensor, Tensor]] = {}
+        pos = 0
+        for name, dim in FILM_TAPS:
+            cache[name] = (g[pos : pos + dim].clone(), b[pos : pos + dim].clone())
+            pos += dim
+        self.film_cache = cache
+        return True
+
+    def clear_speaker_embedding(self) -> None:
+        self.film_cache = None
 
     @classmethod
     def from_model(cls, model: SuiteFilterV5) -> "StreamingSuiteFilterV5":
         model.eval()
-        return cls(extract_fused_params(model))
+        inst = cls(extract_fused_params(model), enable_erb_boost=model.erb_boost_enabled)
+        inst.max_atten = float(model.correction.max_atten)
+        inst.max_recover = float(model.correction.max_recover)
+        inst.max_boost = float(model.correction.max_boost)
+        inst.max_eq_db = float(model.correction.max_eq_db)
+        inst.signed_eq_enabled = bool(model.correction.signed_eq)
+        inst.max_cplx_scale = float(model.correction.max_cplx_scale)
+        return inst
 
     def reset(self) -> None:
         self.prev_pcm = torch.zeros(HOP_SIZE, dtype=torch.float32)
@@ -207,9 +312,144 @@ class StreamingSuiteFilterV5:
         self.df_gru_h0 = torch.zeros(256, dtype=torch.float32)
         self.df_gru_h1 = torch.zeros(256, dtype=torch.float32)
         self.corr_gru_h = torch.zeros(64, dtype=torch.float32)
+        self.mic_tilt_state = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.eq_db_state = torch.zeros(NB_ERB, dtype=torch.float32)
         self.spec_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
         self.spec_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        # M3 DeclipPreNet + continuous BWE exciter streaming state
+        self.declip_prev_x = 0.0
+        self.declip_env_ring = np.zeros(DECLIP_ENV_WIN, dtype=np.float32)
+        self.declip_env_pos = 0
+        self.declip_flat_ring = np.zeros(DECLIP_FLAT_WIN, dtype=np.float32)
+        self.declip_flat_pos = 0
+        self.declip_ctx_ring = np.zeros(DECLIP_CTX_WIN, dtype=np.float32)
+        self.declip_ctx_pos = 0
+        self.declip_in_hist = torch.zeros(4, DECLIP_KERNEL - 1, dtype=torch.float32)
+        self.declip_blk_hists = [
+            torch.zeros(DECLIP_CHANNELS, (DECLIP_KERNEL - 1) * d, dtype=torch.float32)
+            for d in DECLIP_DILATIONS
+        ]
+        self.bwe_x2_ring = np.zeros(BWE_RMS_WIN, dtype=np.float64)
+        self.bwe_x2_sum = 0.0
+        self.bwe_x2_pos = 0
+        self.bwe_u2_ring = np.zeros(BWE_RMS_WIN, dtype=np.float64)
+        self.bwe_u2_sum = 0.0
+        self.bwe_u2_pos = 0
+        self.bwe_prev_harm = torch.zeros(HOP_SIZE, dtype=torch.float32)
+        self.bwe_prev_noise = torch.zeros(HOP_SIZE, dtype=torch.float32)
+        self.harm_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.harm_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.noise_hist_re = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.noise_hist_im = torch.zeros(DF_ORDER, FREQ_BINS, dtype=torch.float32)
+        self.bwe_gru_h = torch.zeros(BWE_HIDDEN, dtype=torch.float32)
+        self.bwe_mic_tilt = torch.zeros(NB_ERB, dtype=torch.float32)
+        self.bwe_lvl_state = 0.0
+        self.bwe_prng_idx = 0
         self.frame_idx = 0
+
+    def _declip_hop(self, x_in: Tensor) -> Tensor:
+        x_np = x_in.numpy()
+        n = HOP_SIZE
+        feats = np.empty((4, n), dtype=np.float32)
+        envs = np.empty(n, dtype=np.float32)
+        pconfs = np.empty(n, dtype=np.float32)
+        prev_x = self.declip_prev_x
+        env_ring = self.declip_env_ring
+        epos = self.declip_env_pos
+        flat_ring = self.declip_flat_ring
+        fpos = self.declip_flat_pos
+        ctx_ring = self.declip_ctx_ring
+        cpos = self.declip_ctx_pos
+        for i in range(n):
+            xi = float(x_np[i])
+            env_ring[epos] = abs(xi)
+            epos = (epos + 1) % DECLIP_ENV_WIN
+            env = float(env_ring.max())
+            if env < 1e-4:
+                env = 1e-4
+            xn = xi / env
+            dx = abs(xi - prev_x) / env
+            if dx > 2.0:
+                dx = 2.0
+            prev_x = xi
+            npk = 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, (abs(xn) - 0.95) * 50.0))))
+            fl = npk * math.exp(-dx / 0.005)
+            flat_ring[fpos] = fl
+            fpos = (fpos + 1) % DECLIP_FLAT_WIN
+            frun = float(flat_ring.mean())
+            ctx_ring[cpos] = frun
+            cpos = (cpos + 1) % DECLIP_CTX_WIN
+            fctx = float(ctx_ring.max())
+            pc = 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, (fctx - 0.55) * 32.0))))
+            feats[0, i] = xn
+            feats[1, i] = dx
+            feats[2, i] = fl
+            feats[3, i] = frun
+            envs[i] = env
+            pconfs[i] = pc
+        self.declip_prev_x = prev_x
+        self.declip_env_pos = epos
+        self.declip_flat_pos = fpos
+        self.declip_ctx_pos = cpos
+
+        p = self.params
+        f_t = torch.from_numpy(feats)
+        in_cat = torch.cat([self.declip_in_hist, f_t], dim=1)
+        self.declip_in_hist.copy_(in_cat[:, -(DECLIP_KERNEL - 1) :])
+        h = F.relu(F.conv1d(in_cat.unsqueeze(0), p["declip.in.w"], p["declip.in.b"]).squeeze(0))
+        for bi, d in enumerate(DECLIP_DILATIONS):
+            pad = (DECLIP_KERNEL - 1) * d
+            cat_b = torch.cat([self.declip_blk_hists[bi], h], dim=1)
+            self.declip_blk_hists[bi].copy_(cat_b[:, -pad:])
+            hd = F.relu(
+                F.conv1d(
+                    cat_b.unsqueeze(0),
+                    p[f"declip.b{bi}.dw.w"],
+                    p[f"declip.b{bi}.dw.b"],
+                    dilation=d,
+                    groups=DECLIP_CHANNELS,
+                ).squeeze(0)
+            )
+            hp = F.relu(F.conv1d(hd.unsqueeze(0), p[f"declip.b{bi}.pw.w"], p[f"declip.b{bi}.pw.b"]).squeeze(0))
+            h = h + hp
+        out = F.conv1d(h.unsqueeze(0), p["declip.out.w"], p["declip.out.b"]).squeeze(0)
+        delta = DECLIP_MAX_DELTA * torch.tanh(out[0])
+        gate = torch.sigmoid(out[1])
+        env_t = torch.from_numpy(envs)
+        pc_t = torch.from_numpy(pconfs)
+        sil_guard = torch.sigmoid((torch.log10(env_t + 1e-8) + 3.7) * 6.0)
+        return x_in + env_t * (gate * pc_t * sil_guard) * delta
+
+    def _harm_exciter_hop(self, x_dec: Tensor) -> Tensor:
+        x_np = x_dec.numpy()
+        out = np.empty(HOP_SIZE, dtype=np.float32)
+        x2_ring = self.bwe_x2_ring
+        x2_sum = self.bwe_x2_sum
+        x2_pos = self.bwe_x2_pos
+        u2_ring = self.bwe_u2_ring
+        u2_sum = self.bwe_u2_sum
+        u2_pos = self.bwe_u2_pos
+        inv_win = 1.0 / float(BWE_RMS_WIN)
+        for i in range(HOP_SIZE):
+            xi = float(x_np[i])
+            x2 = xi * xi
+            x2_sum += x2 - float(x2_ring[x2_pos])
+            x2_ring[x2_pos] = x2
+            x2_pos = (x2_pos + 1) % BWE_RMS_WIN
+            r2 = max(x2_sum * inv_win, 1e-10)
+            u = xi / math.sqrt(r2 + 1e-8)
+            u_soft = u / math.sqrt(1.0 + 0.25 * u * u)
+            u2 = u_soft * u_soft
+            u2_sum += u2 - float(u2_ring[u2_pos])
+            u2_ring[u2_pos] = u2
+            u2_pos = (u2_pos + 1) % BWE_RMS_WIN
+            u2_mean = u2_sum * inv_win
+            out[i] = float(u_soft * u2 + 0.6 * (u2 - u2_mean))
+        self.bwe_x2_sum = x2_sum
+        self.bwe_x2_pos = x2_pos
+        self.bwe_u2_sum = u2_sum
+        self.bwe_u2_pos = u2_pos
+        return torch.from_numpy(out)
 
     def process_frame(self, frame_480: np.ndarray | Tensor) -> np.ndarray:
         if isinstance(frame_480, np.ndarray):
@@ -218,6 +458,29 @@ class StreamingSuiteFilterV5:
             x_in = frame_480.detach().float().cpu()
         if x_in.shape != (HOP_SIZE,):
             raise ValueError(f"Expected frame shape ({HOP_SIZE},), got {tuple(x_in.shape)}")
+
+        if self.bwe_declip_enabled:
+            x_in = self._declip_hop(x_in)
+            h_hop = self._harm_exciter_hop(x_in)
+            n_hop = torch.from_numpy(
+                continuous_prng_noise(HOP_SIZE, seed=PRNG_DEFAULT_SEED, start_idx=self.bwe_prng_idx)
+            )
+            self.bwe_prng_idx += HOP_SIZE
+            h_buf = torch.cat([self.bwe_prev_harm, h_hop], dim=0)
+            self.bwe_prev_harm.copy_(h_hop)
+            h_spec = torch.fft.rfft(h_buf * self.window, n=FFT_SIZE) * float(WNORM)
+            self.harm_hist_re[:-1].copy_(self.harm_hist_re[1:].clone())
+            self.harm_hist_im[:-1].copy_(self.harm_hist_im[1:].clone())
+            self.harm_hist_re[-1].copy_(h_spec.real.float())
+            self.harm_hist_im[-1].copy_(h_spec.imag.float())
+
+            n_buf = torch.cat([self.bwe_prev_noise, n_hop], dim=0)
+            self.bwe_prev_noise.copy_(n_hop)
+            n_spec = torch.fft.rfft(n_buf * self.window, n=FFT_SIZE) * float(WNORM)
+            self.noise_hist_re[:-1].copy_(self.noise_hist_re[1:].clone())
+            self.noise_hist_im[:-1].copy_(self.noise_hist_im[1:].clone())
+            self.noise_hist_re[-1].copy_(n_spec.real.float())
+            self.noise_hist_im[-1].copy_(n_spec.imag.float())
 
         buf = torch.cat([self.prev_pcm, x_in], dim=0)
         self.prev_pcm.copy_(x_in)
@@ -269,6 +532,9 @@ class StreamingSuiteFilterV5:
 
         cemb = F.relu(_grouped_linear_row_major(c1.permute(1, 0).reshape(-1), p["enc.df_fc_emb.w"]))
         emb_in = e3.permute(1, 0).reshape(-1) + cemb
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["enc_pre"]
+            emb_in = emb_in * fg + fb
         eh = F.relu(_grouped_linear_row_major(emb_in, p["enc.emb_gru.linear_in.w"]))
         self.enc_gru_h = _gru_step(
             eh,
@@ -279,6 +545,9 @@ class StreamingSuiteFilterV5:
             p["enc.emb_gru.gru.b_hh_l0"],
         )
         emb = F.relu(_grouped_linear_row_major(self.enc_gru_h, p["enc.emb_gru.linear_out.w"]))
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["enc_post"]
+            emb = emb * fg + fb
 
         dh = F.relu(_grouped_linear_row_major(emb, p["erb_dec.emb_gru.linear_in.w"]))
         self.erb_gru_h0 = _gru_step(
@@ -298,6 +567,9 @@ class StreamingSuiteFilterV5:
             p["erb_dec.emb_gru.gru.b_hh_l1"],
         )
         d_emb = F.relu(_grouped_linear_row_major(self.erb_gru_h1, p["erb_dec.emb_gru.linear_out.w"]))
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["erb_dec"]
+            d_emb = d_emb * fg + fb
         d_emb_cf = d_emb.view(8, 64).permute(1, 0)
 
         p3 = F.relu(e3 * p["erb_dec.conv3p.w"].view(64, 1) + p["erb_dec.conv3p.b"].view(64, 1))
@@ -358,7 +630,11 @@ class StreamingSuiteFilterV5:
             p["df_dec.df_gru.gru.b_hh_l1"],
         )
         fskip = _grouped_linear_row_major(emb, p["df_dec.df_skip.w"])
-        fout = torch.tanh(_grouped_linear_row_major(self.df_gru_h1 + fskip, p["df_dec.df_out.w"]))
+        c_df = self.df_gru_h1 + fskip
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["df_dec"]
+            c_df = c_df * fg + fb
+        fout = torch.tanh(_grouped_linear_row_major(c_df, p["df_dec.df_out.w"]))
         df_coefs = fout.view(NB_DF, DF_ORDER * 2) + c0p.permute(1, 0)
 
         t = self.frame_idx
@@ -398,9 +674,26 @@ class StreamingSuiteFilterV5:
         f_r = torch.log((er + eps_t) / (ex + eps_t)).clamp(-6.0, 2.0)
         log_ex = torch.log(ex + eps_t)
         f_tilt = (log_ex - log_ex.mean()).clamp(-6.0, 6.0)
+        speech_keep = (ey / (ex + eps_t)).clamp(0.0, 1.0)
 
-        corr_in = torch.cat([emb, f_y, f_r, f_tilt], dim=0)
+        if self.signed_eq_enabled:
+            log_ey = torch.log(ey + eps_t)
+            tilt_y = (log_ey - log_ey.mean()).clamp(-6.0, 6.0)
+            ey_mean = float(ey.mean().item())
+            ex_mean = float(ex.mean().item())
+            frame_keep = max(0.0, min(1.0, ey_mean / (ex_mean + 1e-12)))
+            frame_db = 10.0 * math.log10(ey_mean + 1e-12)
+            energy_gate = 1.0 / (1.0 + math.exp(-(frame_db + 55.0) * 0.2))
+            lr_t = self.mic_tilt_alpha * frame_keep * energy_gate
+            self.mic_tilt_state = (1.0 - lr_t) * self.mic_tilt_state + lr_t * tilt_y
+            corr_in = torch.cat([emb, f_y, f_r, f_tilt, self.mic_tilt_state], dim=0)
+        else:
+            corr_in = torch.cat([emb, f_y, f_r, f_tilt], dim=0)
+
         ch = F.silu(F.linear(corr_in, p["corr.in.w"], p["corr.in.b"]))
+        if self.film_cache is not None:
+            fg, fb = self.film_cache["corr"]
+            ch = ch * fg + fb
         self.corr_gru_h = _gru_step(
             ch,
             self.corr_gru_h,
@@ -415,21 +708,112 @@ class StreamingSuiteFilterV5:
         a_full = torch.matmul(a_erb, self.erb_inv_fb)
         b_full = torch.matmul(b_erb, self.erb_inv_fb)
 
-        delta = self.max_cplx_scale * torch.tanh(raw[2 * NB_ERB :].view(NB_DF, 2))
+        s_hat_re = (1.0 - a_full) * sy_re + b_full * sr_re
+        s_hat_im = (1.0 - a_full) * sy_im + b_full * sr_im
+
+        if self.signed_eq_enabled and self.max_eq_db > 0.0:
+            raw_eq_db = self.max_eq_db * torch.tanh(raw[2 * NB_ERB : 3 * NB_ERB])
+            self.eq_db_state = self.eq_smooth_alpha * self.eq_db_state + (1.0 - self.eq_smooth_alpha) * raw_eq_db
+            pos_db = F.relu(self.eq_db_state) * speech_keep * (1.0 - a_erb)
+            neg_db = -F.relu(-self.eq_db_state)
+            g_erb = torch.pow(10.0, (pos_db + neg_db) * 0.05)
+            g_full = torch.matmul(g_erb, self.erb_inv_fb)
+            s_hat_re = s_hat_re * g_full
+            s_hat_im = s_hat_im * g_full
+            cplx_off = 3 * NB_ERB
+        elif self.erb_boost_enabled and self.max_boost > 0.0:
+            g_erb = 1.0 + self.max_boost * torch.sigmoid(raw[2 * NB_ERB : 3 * NB_ERB]) * (1.0 - a_erb)
+            g_full = torch.matmul(g_erb, self.erb_inv_fb)
+            s_hat_re = s_hat_re * g_full
+            s_hat_im = s_hat_im * g_full
+            cplx_off = 3 * NB_ERB
+        else:
+            cplx_off = 2 * NB_ERB
+
+        delta = self.max_cplx_scale * torch.tanh(raw[cplx_off:].view(NB_DF, 2))
         sy_lo_re = sy_re[:NB_DF]
         sy_lo_im = sy_im[:NB_DF]
         c_re = (delta[:, 0] * sy_lo_re - delta[:, 1] * sy_lo_im) * self.w_taper
         c_im = (delta[:, 0] * sy_lo_im + delta[:, 1] * sy_lo_re) * self.w_taper
 
-        s_hat_re = (1.0 - a_full) * sy_re + b_full * sr_re
-        s_hat_im = (1.0 - a_full) * sy_im + b_full * sr_im
         s_hat_re[:NB_DF] = s_hat_re[:NB_DF] + c_re
         s_hat_im[:NB_DF] = s_hat_im[:NB_DF] + c_im
+
+        if self.bwe_declip_enabled:
+            bwe_py = s_hat_re * s_hat_re + s_hat_im * s_hat_im
+            bwe_ey = torch.matmul(bwe_py, self.erb_fb)
+            bwe_log_ey = torch.log(bwe_ey + eps_t)
+            bwe_tilt_y = (bwe_log_ey - bwe_log_ey.mean()).clamp(-6.0, 6.0)
+            bwe_tilt_x = f_tilt
+            bwe_ey_base = float(bwe_ey[1:19].mean().item())
+            bwe_ex_base = float(ex[1:19].mean().item())
+            bwe_keep = max(0.0, min(1.0, bwe_ey_base / (bwe_ex_base + 1e-12)))
+            bwe_db = 10.0 * math.log10(bwe_ey_base + 1e-12)
+            bwe_sil = (1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, (bwe_db + 52.0) * 0.30))))) if bwe_ey_base > 1e-9 else 0.0
+            bwe_lr = 0.06 * bwe_keep * bwe_sil
+            self.bwe_mic_tilt = (1.0 - bwe_lr) * self.bwe_mic_tilt + bwe_lr * bwe_tilt_y
+            self.bwe_lvl_state = 0.85 * self.bwe_lvl_state + 0.15 * bwe_ey_base
+            bwe_ey_ref = 0.5 * bwe_ey_base + 0.5 * self.bwe_lvl_state
+
+            bwe_log_ey_norm = ((bwe_log_ey + 10.0) / 5.0).clamp(-3.0, 3.0)
+            bwe_feats = torch.cat([bwe_log_ey_norm, bwe_tilt_y, bwe_tilt_x, self.bwe_mic_tilt], dim=0)
+            bh = F.silu(F.linear(bwe_feats, p["bwe.in.w"], p["bwe.in.b"]))
+            self.bwe_gru_h = _gru_step(
+                bh,
+                self.bwe_gru_h,
+                p["bwe.gru.w_ih_l0"],
+                p["bwe.gru.w_hh_l0"],
+                p["bwe.gru.b_ih_l0"],
+                p["bwe.gru.b_hh_l0"],
+            )
+            bwe_raw = F.linear(self.bwe_gru_h, p["bwe.out.w"], p["bwe.out.b"])
+            bw_probs = F.softmax(bwe_raw[:3], dim=0)
+            p_8k = float(bw_probs[0].item())
+            p_16k = float(bw_probs[1].item())
+            p_full = float(bw_probs[2].item())
+            fb_supp = 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, (0.92 - p_full) * 35.0))))
+            p_8k_eff = p_8k * fb_supp
+            p_16k_eff = p_16k * fb_supp
+            bwe_active = min(1.0, max(0.0, p_8k_eff + p_16k_eff))
+
+            trim_db_erb = (12.0 * torch.tanh(bwe_raw[3 + 2 * NB_ERB :])).clamp(-12.0, 3.0) * (bwe_active * bwe_sil)
+            trim_db_full = torch.matmul(trim_db_erb, self.erb_inv_fb) * self.bwe_trim_mask
+            trim_lin_full = torch.pow(10.0, trim_db_full * 0.05)
+            s_hat_re = s_hat_re * trim_lin_full
+            s_hat_im = s_hat_im * trim_lin_full
+
+            amp_erb = BWE_MAX_AMP * torch.sigmoid(bwe_raw[3 : 3 + NB_ERB]).pow(2)
+            v_erb = torch.sigmoid(bwe_raw[3 + NB_ERB : 3 + 2 * NB_ERB])
+
+            sh_re = self.harm_hist_re[DF_ORDER - 1 - DF_LOOKAHEAD]
+            sh_im = self.harm_hist_im[DF_ORDER - 1 - DF_LOOKAHEAD]
+            sn_re = self.noise_hist_re[DF_ORDER - 1 - DF_LOOKAHEAD]
+            sn_im = self.noise_hist_im[DF_ORDER - 1 - DF_LOOKAHEAD]
+            eh = torch.matmul(sh_re * sh_re + sh_im * sh_im, self.erb_fb)
+            en = torch.matmul(sn_re * sn_re + sn_im * sn_im, self.erb_fb)
+            eh_floor = max(float(eh.mean().item()) * 1e-4, 1e-12)
+            harm_inv = torch.matmul(1.0 / torch.sqrt(eh + eh_floor), self.erb_inv_fb)
+            noise_inv = torch.matmul(1.0 / torch.sqrt(en + 1e-12), self.erb_inv_fb)
+
+            amp_full = torch.matmul(amp_erb, self.erb_inv_fb)
+            v_full = torch.matmul(v_erb, self.erb_inv_fb).clamp(0.02, 0.98)
+            nv_full = torch.sqrt((1.0 - v_full * v_full).clamp_min(1e-4))
+            bin_mask = p_8k_eff * self.bwe_mask_8k + p_16k_eff * self.bwe_mask_16k
+            scale = math.sqrt(bwe_ey_ref + 1e-12) * bwe_sil
+            gain_full = scale * bin_mask * amp_full
+            s_hat_re = s_hat_re + gain_full * (v_full * sh_re * harm_inv + nv_full * sn_re * noise_inv)
+            s_hat_im = s_hat_im + gain_full * (v_full * sh_im * harm_inv + nv_full * sn_im * noise_inv)
 
         s_hat_c = torch.complex(s_hat_re, s_hat_im)
         time_frame = torch.fft.irfft(s_hat_c, n=FFT_SIZE) * (float(FFT_SIZE) * self.window)
         out = self.ola_buf + time_frame[:HOP_SIZE]
         self.ola_buf.copy_(time_frame[HOP_SIZE:])
+        if self.signed_eq_enabled:
+            knee = 0.95
+            headroom = 0.049
+            ax = out.abs()
+            limited = torch.sign(out) * (knee + headroom * torch.tanh((ax - knee) / headroom))
+            out = torch.where(ax > knee, limited, out)
         return out.numpy().astype(np.float32, copy=True)
 
     def process_wav(self, wav: np.ndarray | Tensor) -> np.ndarray:

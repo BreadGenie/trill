@@ -90,6 +90,34 @@ Audio passes through unprocessed until the model is ready. Set `bypassUntilReady
 
 </details>
 
+### Experimental v6 Models (Opt-In)
+
+`trill_v5.sflt` remains the production default. Two experimental SFLT v6 weights are also bundled for opt-in testing:
+
+- **`trill_v6_m2.sflt`** (`3.3 MB` gz): Signed EQ, dereverb, soft limiter, and optional personalized voice isolation (`trill_spkenc.sflt`, `0.6 MB` gz).
+- **`trill_v6_m3.sflt`** (`3.4 MB` gz): Everything in M2 plus causal declipping (`+3.26 dB` SI-SDR on hard-clipped speech) and 8/16 → 48 kHz bandwidth extension.
+
+```ts
+import { createSpeakerEnroller, trill } from '@frappe/trill'
+
+// Enroll a speaker from >= 0.5s (recommended 2–4s) of 48 kHz mono PCM
+const enroller = await createSpeakerEnroller({ baseUrl: '/trill' })
+const speakerEmbedding = enroller.enroll(enrollmentPcm48k)
+enroller.dispose()
+
+// Opt into experimental v6 M3 with optional voice isolation
+const clean = await trill(microphone, {
+  baseUrl: '/trill',
+  weightsFile: 'trill_v6_m3.sflt',
+  speakerEmbedding,
+})
+
+// Clear voice isolation at runtime
+await clean.worklet.setSpeakerEmbedding(null)
+```
+
+> **Status & caveats:** In streaming WASM benchmarks, v6.1 M3 improves clean-speech PESQ/LSD, hard declipping, muffled speech, and combined 8 kHz + clipping over v5, but still trails v5 slightly on unenrolled VoiceBank+DEMAND (`18.73` vs `19.44 dB` SI-SDR) and two demo noise clips (`dog`, `vacuum`), and 8 kHz BWE has PESQ/listening tradeoffs. See [benchmarks/v6-promotion-gate.md](benchmarks/v6-promotion-gate.md) for the full streaming WASM report.
+
 ## Benchmarks
 
 Results on 40 clips from the VoiceBank+DEMAND test set. Higher is better.

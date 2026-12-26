@@ -460,3 +460,182 @@ def test_streaming_v5_matches_offline_and_reset_exact(tmp_path: Path):
         speech_q = reloaded.process_wav(speech)
         assert _si_sdr_np(speech_ref, speech_q) >= 25.0
 
+
+def test_m1_erb_boost_streaming_and_sflt_v6_roundtrip(tmp_path: Path):
+    from suite_filter.dataset import M1_CURRICULUM_PROBS, M1_DEV_BUCKET_COUNTS, _apply_muffled_mic, _apply_reverb_pair
+    from suite_filter.export import FLAG_SIGNED_EQ, SFLT_VERSION_V6, export_sflt_v5, load_exported_streaming
+    from suite_filter.streaming import StreamingSuiteFilterV5
+
+    assert math.isclose(sum(p for _, p in M1_CURRICULUM_PROBS), 1.0, abs_tol=1e-9)
+    assert dict(M1_DEV_BUCKET_COUNTS)["reverb_heavy"] > 0
+    assert dict(M1_DEV_BUCKET_COUNTS)["muffled_mic"] > 0
+
+    rng_np = np.random.default_rng(7)
+    t = np.arange(48000, dtype=np.float32) / 48000.0
+    speech = (0.2 * np.sin(2 * np.pi * 440.0 * t) + 0.1 * np.sin(2 * np.pi * 4200.0 * t)).astype(np.float32)
+    wet, tgt = _apply_reverb_pair(speech, None, 48000, rng_np)
+    assert wet.shape == speech.shape and tgt.shape == speech.shape
+    assert np.all(np.isfinite(wet)) and np.all(np.isfinite(tgt))
+    muf = _apply_muffled_mic(speech, 48000, rng_np)
+    assert muf.shape == speech.shape and np.all(np.isfinite(muf))
+    # Verify muffled mic actually attenuates high frequency (4.2 kHz) relative to 440 Hz.
+    freqs = np.fft.rfftfreq(len(speech), d=1.0 / 48000.0)
+    sp_c = np.abs(np.fft.rfft(speech))
+    sp_m = np.abs(np.fft.rfft(muf))
+    hf_c = sp_c[(freqs > 3500) & (freqs < 5000)].max()
+    lf_c = sp_c[(freqs > 300) & (freqs < 600)].max()
+    hf_m = sp_m[(freqs > 3500) & (freqs < 5000)].max()
+    lf_m = sp_m[(freqs > 300) & (freqs < 600)].max()
+    assert (hf_m / lf_m) < (hf_c / lf_c) * 0.75
+
+    # Verify M1.2 model with signed 12*tanh dB EQ head matches streaming + SFLT v6 export.
+    v6 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True, enable_erb_boost=True)
+    assert v6.erb_boost_enabled and v6.signed_eq_enabled
+    assert v6.correction.max_atten == pytest.approx(0.85)
+    assert v6.correction.max_eq_db == pytest.approx(12.0)
+    assert v6.correction.corr_in.weight.shape[1] == 512 + 4 * 32
+    assert v6.correction.corr_out.bias.shape[0] == 3 * 32 + 2 * 96
+    with torch.no_grad():
+        torch.manual_seed(11)
+        v6.correction.corr_out.weight.normal_(0.0, 0.05)
+        v6.correction.corr_out.bias[64:80].fill_(-0.3)
+        v6.correction.corr_out.bias[80:96].fill_(0.6)
+    v6.eval()
+
+    wav = torch.randn(480 * 24, generator=torch.Generator().manual_seed(19)) * 0.15
+    with torch.no_grad():
+        offline = v6(wav).numpy()
+    streamer = StreamingSuiteFilterV5.from_model(v6)
+    streamed = streamer.process_wav(wav.numpy())
+    latency = 3 * 480
+    assert float(np.max(np.abs(streamed[:-latency] - offline[:-latency]))) < 1e-4
+
+    bin_path = tmp_path / "model_v6.sflt"
+    meta = export_sflt_v5(v6, bin_path)
+    assert meta["version"] == SFLT_VERSION_V6
+    assert meta["flags"] == FLAG_SIGNED_EQ
+    reloaded = load_exported_streaming(bin_path)
+    assert reloaded.signed_eq_enabled
+    q_out = reloaded.process_wav(wav.numpy())
+    assert q_out.shape == offline.shape and np.all(np.isfinite(q_out))
+
+    # Verify no_anchor_mask zeroes out trust/anchor loss and eq_env/tail losses are positive & finite.
+    crit = SuiteFilterLoss(trust_weight=0.05, w_eq_env=0.22, w_tail=0.16)
+    est = wav.unsqueeze(0)
+    tgt_t = wav.unsqueeze(0) * 0.9
+    noisy_t = wav.unsqueeze(0)
+    df3_t = wav.unsqueeze(0) * 0.5
+    _, stats_masked = crit(
+        est,
+        tgt_t,
+        noisy_t,
+        df3_wav=df3_t,
+        no_anchor_mask=torch.tensor([True]),
+        reverb_mask=torch.tensor([True]),
+    )
+    _, stats_unmasked = crit(est, tgt_t, noisy_t, df3_wav=df3_t, no_anchor_mask=torch.tensor([False]))
+    assert stats_masked["trust"] == 0.0
+    assert stats_masked["anchor"] == 0.0
+    assert stats_unmasked["trust"] > 0.0
+    assert math.isfinite(stats_masked["eq_env"])
+    assert math.isfinite(stats_masked["tail"])
+
+
+def test_m2_speaker_encoder_and_film_streaming_roundtrip(tmp_path: Path):
+    from suite_filter.export import (
+        FLAG_SIGNED_EQ,
+        FLAG_SPEAKER_FILM,
+        SFLT_VERSION_V6,
+        export_sflt_v5,
+        load_exported_streaming,
+    )
+    from suite_filter.speaker_encoder import (
+        AAMSoftmaxLoss,
+        SPK_EMB_DIM,
+        TrillSpeakerEncoder,
+        export_speaker_encoder,
+        load_speaker_encoder_fused,
+        run_speaker_encoder_fused,
+    )
+    from suite_filter.streaming import StreamingSuiteFilterV5
+
+    # 1. TrillSpeakerEncoder forward, CMN gain invariance, AAM-Softmax grad, and SPKE binary roundtrip.
+    torch.manual_seed(42)
+    spk_enc = TrillSpeakerEncoder()
+    spk_enc.train()
+    wav_batch = torch.randn(4, 48000) * 0.15
+    emb_batch = spk_enc(wav_batch)
+    assert emb_batch.shape == (4, SPK_EMB_DIM)
+    assert torch.allclose(emb_batch.norm(dim=-1), torch.ones(4), atol=1e-5)
+
+    aam = AAMSoftmaxLoss(SPK_EMB_DIM, num_speakers=10)
+    loss_spk = aam(emb_batch, torch.tensor([0, 1, 2, 3]))
+    loss_spk.backward()
+    assert spk_enc.stem_conv.weight.grad is not None and torch.isfinite(spk_enc.stem_conv.weight.grad).all()
+    assert spk_enc.fc.weight.grad is not None and torch.isfinite(spk_enc.fc.weight.grad).all()
+
+    spk_enc.eval()
+    with torch.no_grad():
+        e1 = spk_enc(wav_batch[0])
+        e1_loud = spk_enc(wav_batch[0] * 3.0)
+        assert float(torch.dot(e1, e1_loud).item()) > 0.9999
+
+    spke_path = tmp_path / "spkenc.sflt"
+    spke_meta = export_speaker_encoder(spk_enc, spke_path)
+    assert spke_meta["gzip_bytes"] < 800_000
+    fused = load_speaker_encoder_fused(spke_path)
+    e1_fused = run_speaker_encoder_fused(fused, wav_batch[0])
+    assert float((e1 - e1_fused).abs().max().item()) < 2e-3
+
+    # 2. SuiteFilterV5 with FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM: bypass, live grads, streaming parity, SFLT v6 export.
+    v6m2 = SuiteFilterV5(df3=DF3Core(), freeze_backbone=True, enable_erb_boost=True, enable_speaker_film=True)
+    assert v6m2.speaker_film_enabled and v6m2.spk_film is not None
+
+    # Verify live gradients into both fc1 and fc2 at step 0 even with frozen backbone.
+    v6m2.train()
+    mix = torch.randn(2, 480 * 16) * 0.12
+    spk_e = torch.nn.functional.normalize(torch.randn(2, SPK_EMB_DIM), p=2, dim=-1)
+    est = v6m2(mix, spk_emb=spk_e, spk_mask=torch.tensor([1.0, 0.0]))
+    est.pow(2).mean().backward()
+    assert v6m2.spk_film.fc1.weight.grad is not None and float(v6m2.spk_film.fc1.weight.grad.abs().max()) > 0.0
+    assert v6m2.spk_film.fc2.weight.grad is not None and float(v6m2.spk_film.fc2.weight.grad.abs().max()) > 0.0
+
+    # Amplify FiLM weights so conditioning has a strong measurable effect, then test streaming parity.
+    with torch.no_grad():
+        v6m2.spk_film.fc2.weight.normal_(0.0, 0.15)
+        v6m2.spk_film.fc2.bias.normal_(0.0, 0.05)
+        v6m2.correction.corr_out.weight.normal_(0.0, 0.05)
+    v6m2.eval()
+
+    wav = torch.randn(480 * 24, generator=torch.Generator().manual_seed(99)) * 0.12
+    spk_vec = torch.nn.functional.normalize(torch.randn(SPK_EMB_DIM, generator=torch.Generator().manual_seed(77)), p=2, dim=-1)
+    with torch.no_grad():
+        off_none = v6m2(wav).numpy()
+        off_zero_mask = v6m2(wav.unsqueeze(0), spk_emb=spk_vec.unsqueeze(0), spk_mask=torch.tensor([0.0])).squeeze(0).numpy()
+        off_spk = v6m2(wav, spk_emb=spk_vec).numpy()
+    assert float(np.max(np.abs(off_none - off_zero_mask))) < 1e-6
+    assert float(np.max(np.abs(off_spk - off_none))) > 1e-3
+
+    streamer = StreamingSuiteFilterV5.from_model(v6m2)
+    latency = 3 * 480
+    str_none = streamer.process_wav(wav.numpy())
+    assert float(np.max(np.abs(str_none[:-latency] - off_none[:-latency]))) < 1e-4
+
+    streamer.set_speaker_embedding(spk_vec)
+    str_spk = streamer.process_wav(wav.numpy())
+    assert float(np.max(np.abs(str_spk[:-latency] - off_spk[:-latency]))) < 1e-4
+
+    # Export SFLT v6 with FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM and verify reload.
+    bin_path = tmp_path / "model_v6_m2.sflt"
+    meta = export_sflt_v5(v6m2, bin_path)
+    assert meta["version"] == SFLT_VERSION_V6
+    assert meta["flags"] == (FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM)
+    reloaded = load_exported_streaming(bin_path)
+    assert reloaded.signed_eq_enabled and reloaded.speaker_film_enabled
+    reloaded.set_speaker_embedding(spk_vec)
+    q_spk = reloaded.process_wav(wav.numpy())
+    assert q_spk.shape == off_spk.shape and np.all(np.isfinite(q_spk))
+    assert float(np.max(np.abs(q_spk - reloaded.process_wav(wav.numpy())))) == 0.0
+    reloaded.clear_speaker_embedding()
+    q_none = reloaded.process_wav(wav.numpy())
+    assert float(np.max(np.abs(q_spk - q_none))) > 1e-3

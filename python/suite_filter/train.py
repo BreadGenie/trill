@@ -14,7 +14,15 @@ from scipy.signal import resample_poly
 from torch import Tensor
 from torch.utils.data import DataLoader
 
-from .dataset import BUCKET_NAMES, BUCKET_TO_ID, CurriculumDataset, FixedDevDataset, SyntheticSmokeDataset
+from .dataset import (
+    ALL_BUCKET_NAMES,
+    BUCKET_NAMES,
+    BUCKET_TO_ID,
+    NO_ANCHOR_BUCKETS,
+    CurriculumDataset,
+    FixedDevDataset,
+    SyntheticSmokeDataset,
+)
 from .df3_core import DF3Core
 from .df3_dsp import SAMPLE_RATE, df3_istft
 from .losses import SuiteFilterLoss
@@ -28,11 +36,42 @@ POLY_BAK = np.poly1d([-0.13166888, 1.60915514, -0.39604546])
 DNSMOS_LEN_SAMPLES = int(9.01 * 16000)
 
 MODE_DEFAULTS: Dict[str, Dict[str, float]] = {
-    "poc": {"lr_corr": 3e-4, "lr_dec": 0.0, "trust_weight": 0.0},
-    "decoders": {"lr_corr": 1.5e-4, "lr_dec": 2e-5, "trust_weight": 0.03},
-    "perceptual": {"lr_corr": 5e-5, "lr_dec": 1e-5, "trust_weight": 0.04},
-    "qat": {"lr_corr": 2e-5, "lr_dec": 5e-6, "trust_weight": 0.04},
+    "poc": {"lr_corr": 3e-4, "lr_dec": 0.0, "lr_enc": 0.0, "trust_weight": 0.0},
+    "decoders": {"lr_corr": 1.5e-4, "lr_dec": 2e-5, "lr_enc": 0.0, "trust_weight": 0.03},
+    "full": {"lr_corr": 1.2e-4, "lr_dec": 2e-5, "lr_enc": 5e-6, "trust_weight": 0.03},
+    "perceptual": {"lr_corr": 5e-5, "lr_dec": 1e-5, "lr_enc": 3e-6, "trust_weight": 0.04},
+    "qat": {"lr_corr": 2e-5, "lr_dec": 5e-6, "lr_enc": 2e-6, "trust_weight": 0.04},
 }
+
+NO_ANCHOR_BUCKET_IDS = frozenset(BUCKET_TO_ID[b] for b in NO_ANCHOR_BUCKETS)
+
+
+def _build_no_anchor_mask(bucket_ids: Tensor, device: torch.device) -> Tensor:
+    mask = torch.zeros(bucket_ids.shape, dtype=torch.bool, device=device)
+    bids = bucket_ids.to(device=device)
+    for bid in NO_ANCHOR_BUCKET_IDS:
+        mask = mask | (bids == bid)
+    return mask
+
+
+def _hf_lsd_db_np(ref: np.ndarray, est: np.ndarray, sample_rate: int = SAMPLE_RATE, min_hz: float = 2000.0) -> float:
+    n = min(len(ref), len(est))
+    if n < 960:
+        return float("nan")
+    win = np.hanning(960).astype(np.float32)
+    hop = 480
+    freqs = np.fft.rfftfreq(960, d=1.0 / float(sample_rate))
+    hf_mask = freqs >= min_hz
+    diffs = []
+    for i in range(0, n - 960 + 1, hop):
+        pr = np.abs(np.fft.rfft(ref[i : i + 960] * win)[hf_mask]) ** 2
+        pe = np.abs(np.fft.rfft(est[i : i + 960] * win)[hf_mask]) ** 2
+        if float(np.mean(pr)) < 1e-10:
+            continue
+        lr = 10.0 * np.log10(pr + 1e-10)
+        le = 10.0 * np.log10(pe + 1e-10)
+        diffs.append(float(np.sqrt(np.mean((lr - le) ** 2))))
+    return float(np.mean(diffs)) if diffs else float("nan")
 
 
 class ModelEMA:
@@ -246,14 +285,25 @@ def _compute_composite_score(val_stats: Dict[str, Any]) -> float:
     d_vbd_bak = float(val_stats.get("delta_vbd_bak") or 0.0)
     d_rest_bak = float(val_stats.get("delta_rest_bak") or 0.0)
     d_all_sisnr = float(val_stats.get("delta_sisnr_db") or 0.0)
+    d_rev_sisnr = float(val_stats.get("delta_reverb_sisnr_db") or 0.0)
+    d_rev_pesq = float(val_stats.get("delta_reverb_pesq") or 0.0)
+    d_muf_sisnr = float(val_stats.get("delta_muffled_sisnr_db") or 0.0)
+    d_muf_pesq = float(val_stats.get("delta_muffled_pesq") or 0.0)
+    d_muf_lsd_improv = float(val_stats.get("delta_muffled_hf_lsd_improve_db") or 0.0)
     return (
         1.5 * d_vbd_sisnr
         + 4.0 * d_vbd_pesq
         + 3.5 * d_vbd_bak
         + 3.0 * d_rest_bak
         + 1.0 * d_all_sisnr
+        + 1.2 * d_rev_sisnr
+        + 3.5 * d_rev_pesq
+        + 1.0 * d_muf_sisnr
+        + 3.0 * d_muf_pesq
+        + 0.8 * d_muf_lsd_improv
         - 4.0 * max(0.0, -d_vbd_bak)
         - 2.0 * max(0.0, -d_vbd_sisnr)
+        - 4.0 * max(0.0, -d_vbd_pesq)
     )
 
 
@@ -273,6 +323,8 @@ def evaluate_dev(
         ref_df3.eval()
     crowd_id = BUCKET_TO_ID["crowd"]
     vbd_id = BUCKET_TO_ID["vctk_demand"]
+    reverb_id = BUCKET_TO_ID["reverb_heavy"]
+    muffled_id = BUCKET_TO_ID["muffled_mic"]
 
     losses: List[float] = []
     v5_sisnrs: List[float] = []
@@ -296,15 +348,38 @@ def evaluate_dev(
     df3_rest_sig: List[float] = []
     df3_rest_bak: List[float] = []
 
+    v5_rev_sisnrs: List[float] = []
+    df3_rev_sisnrs: List[float] = []
+    v5_rev_pesqs: List[float | None] = []
+    df3_rev_pesqs: List[float | None] = []
+    v5_rev_ovrl: List[float] = []
+    df3_rev_ovrl: List[float] = []
+
+    v5_muf_sisnrs: List[float] = []
+    df3_muf_sisnrs: List[float] = []
+    v5_muf_pesqs: List[float | None] = []
+    df3_muf_pesqs: List[float | None] = []
+    v5_muf_lsds: List[float] = []
+    df3_muf_lsds: List[float] = []
+
     for noisy, clean, bucket_ids in dev_loader:
         noisy = noisy.to(device)
         clean = clean.to(device)
+        no_anchor = _build_no_anchor_mask(bucket_ids, device)
+        rev_mask = bucket_ids.to(device=device) == reverb_id
         est, aux = model(noisy, return_aux=True)
         if ref_df3 is not None:
             df3_wav = _render_ref_df3_wav(ref_df3, aux["spec_x"], int(noisy.shape[-1]))
         else:
             df3_wav = aux["df3_wav"]
-        loss, _ = criterion(est, clean, noisy, df3_wav=df3_wav)
+        loss, _ = criterion(
+            est,
+            clean,
+            noisy,
+            df3_wav=df3_wav,
+            no_anchor_mask=no_anchor,
+            reverb_mask=rev_mask,
+        )
         losses.append(float(loss.item()))
 
         est_np = est.cpu().numpy()
@@ -360,6 +435,25 @@ def evaluate_dev(
                 df3_rest_sig.append(sd["sig"])
                 df3_rest_bak.append(sd["bak"])
 
+            if bids[i] == reverb_id:
+                v5_rev_sisnrs.append(s_v)
+                df3_rev_sisnrs.append(s_d)
+                if pesq_fn is not None:
+                    v5_rev_pesqs.append(p_v)
+                    df3_rev_pesqs.append(p_d)
+                if dnsmos.available:
+                    v5_rev_ovrl.append(dnsmos.score(ev, SAMPLE_RATE)["ovrl"])
+                    df3_rev_ovrl.append(dnsmos.score(ed, SAMPLE_RATE)["ovrl"])
+
+            if bids[i] == muffled_id:
+                v5_muf_sisnrs.append(s_v)
+                df3_muf_sisnrs.append(s_d)
+                if pesq_fn is not None:
+                    v5_muf_pesqs.append(p_v)
+                    df3_muf_pesqs.append(p_d)
+                v5_muf_lsds.append(_hf_lsd_db_np(r, ev, SAMPLE_RATE))
+                df3_muf_lsds.append(_hf_lsd_db_np(r, ed, SAMPLE_RATE))
+
     sisnr = _mean_finite(v5_sisnrs)
     df3_sisnr = _mean_finite(df3_sisnrs)
     pesq_m = _mean_finite(v5_pesqs)
@@ -380,6 +474,20 @@ def evaluate_dev(
     r_bak = _mean_finite(v5_rest_bak)
     dr_sig = _mean_finite(df3_rest_sig)
     dr_bak = _mean_finite(df3_rest_bak)
+
+    rev_sisnr = _mean_finite(v5_rev_sisnrs)
+    df3_rev_sisnr = _mean_finite(df3_rev_sisnrs)
+    rev_pesq = _mean_finite(v5_rev_pesqs)
+    df3_rev_pesq = _mean_finite(df3_rev_pesqs)
+    rev_ovrl = _mean_finite(v5_rev_ovrl)
+    df3_rev_ovrl = _mean_finite(df3_rev_ovrl)
+
+    muf_sisnr = _mean_finite(v5_muf_sisnrs)
+    df3_muf_sisnr = _mean_finite(df3_muf_sisnrs)
+    muf_pesq = _mean_finite(v5_muf_pesqs)
+    df3_muf_pesq = _mean_finite(df3_muf_pesqs)
+    muf_lsd = _mean_finite(v5_muf_lsds)
+    df3_muf_lsd = _mean_finite(df3_muf_lsds)
 
     return {
         "val_loss": _mean_finite(losses),
@@ -410,6 +518,24 @@ def evaluate_dev(
         "df3_rest_bak": dr_bak,
         "delta_rest_sig": _diff(r_sig, dr_sig),
         "delta_rest_bak": _diff(r_bak, dr_bak),
+        "reverb_sisnr_db": rev_sisnr,
+        "df3_reverb_sisnr_db": df3_rev_sisnr,
+        "delta_reverb_sisnr_db": _diff(rev_sisnr, df3_rev_sisnr),
+        "reverb_pesq": rev_pesq,
+        "df3_reverb_pesq": df3_rev_pesq,
+        "delta_reverb_pesq": _diff(rev_pesq, df3_rev_pesq),
+        "reverb_ovrl": rev_ovrl,
+        "df3_reverb_ovrl": df3_rev_ovrl,
+        "delta_reverb_ovrl": _diff(rev_ovrl, df3_rev_ovrl),
+        "muffled_sisnr_db": muf_sisnr,
+        "df3_muffled_sisnr_db": df3_muf_sisnr,
+        "delta_muffled_sisnr_db": _diff(muf_sisnr, df3_muf_sisnr),
+        "muffled_pesq": muf_pesq,
+        "df3_muffled_pesq": df3_muf_pesq,
+        "delta_muffled_pesq": _diff(muf_pesq, df3_muf_pesq),
+        "muffled_hf_lsd_db": muf_lsd,
+        "df3_muffled_hf_lsd_db": df3_muf_lsd,
+        "delta_muffled_hf_lsd_improve_db": _diff(df3_muf_lsd, muf_lsd),
     }
 
 
@@ -462,15 +588,24 @@ def evaluate_brutal_clips(
     }
 
 
-def _configure_mode(model: SuiteFilterV5, mode: str) -> None:
+def _configure_mode(model: SuiteFilterV5, mode: str, unfreeze_enc: bool = False) -> None:
     if mode == "poc":
         model.freeze_backbone()
         model.set_qat(False)
+    elif mode == "full":
+        model.unfreeze_all()
+        model.set_qat(False)
     elif mode in ("decoders", "perceptual"):
-        model.unfreeze_decoders()
+        if unfreeze_enc:
+            model.unfreeze_all()
+        else:
+            model.unfreeze_decoders()
         model.set_qat(False)
     elif mode == "qat":
-        model.unfreeze_decoders()
+        if unfreeze_enc:
+            model.unfreeze_all()
+        else:
+            model.unfreeze_decoders()
         model.set_qat(True)
     else:
         raise ValueError(f"Unknown mode: {mode}")
@@ -481,11 +616,13 @@ def _build_optimizer(
     mode: str,
     lr_corr: float,
     lr_dec: float,
+    lr_enc: float,
     weight_decay: float,
 ) -> torch.optim.Optimizer:
     if mode == "poc":
         params = [p for p in model.correction.parameters() if p.requires_grad]
         return torch.optim.AdamW(params, lr=lr_corr, weight_decay=weight_decay)
+    enc_params = [p for p in model.df3.enc.parameters() if p.requires_grad]
     dec_params = [
         p
         for mod in (model.df3.erb_dec, model.df3.df_dec)
@@ -494,6 +631,8 @@ def _build_optimizer(
     ]
     corr_params = [p for p in model.correction.parameters() if p.requires_grad]
     groups = []
+    if enc_params and lr_enc > 0.0:
+        groups.append({"params": enc_params, "lr": lr_enc})
     if dec_params:
         groups.append({"params": dec_params, "lr": lr_dec})
     if corr_params:
@@ -530,7 +669,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--df3-zip", type=Path, default=Path("/tmp/df3-eval/DeepFilterNet3.zip"))
     ap.add_argument("--data-dir", type=Path, default=Path("/content/data"))
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--mode", choices=("poc", "decoders", "perceptual", "qat"), default="poc")
+    ap.add_argument("--mode", choices=("poc", "decoders", "full", "perceptual", "qat"), default="poc")
+    ap.add_argument("--curriculum", choices=("v5", "m1"), default="v5")
+    ap.add_argument("--erb-boost", action="store_true")
+    ap.add_argument("--unfreeze-enc", action="store_true")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--epoch-size", type=int, default=4000)
     ap.add_argument("--batch-size", type=int, default=32)
@@ -538,6 +680,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--segment-sec", type=float, default=3.0)
     ap.add_argument("--lr", type=float, default=None)
     ap.add_argument("--lr-dec", type=float, default=None)
+    ap.add_argument("--lr-enc", type=float, default=None)
     ap.add_argument("--trust-weight", type=float, default=None)
     ap.add_argument("--max-perc-grad-ratio", type=float, default=0.15)
     ap.add_argument("--d-every", type=int, default=2)
@@ -568,13 +711,21 @@ def main() -> None:
     defaults = MODE_DEFAULTS[args.mode]
     lr_corr = float(args.lr if args.lr is not None else defaults["lr_corr"])
     lr_dec = float(args.lr_dec if args.lr_dec is not None else defaults["lr_dec"])
+    lr_enc = float(args.lr_enc if args.lr_enc is not None else defaults["lr_enc"])
     trust_weight = float(args.trust_weight if args.trust_weight is not None else defaults["trust_weight"])
+    enable_erb_boost = bool(args.erb_boost or args.curriculum == "m1")
+    unfreeze_enc = bool(args.unfreeze_enc or args.mode == "full")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = (device.type == "cuda") and (not args.no_amp) and torch.cuda.is_bf16_supported()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    model = SuiteFilterV5.from_df3_zip(args.df3_zip, freeze_backbone=(args.mode == "poc"), device=device)
+    model = SuiteFilterV5.from_df3_zip(
+        args.df3_zip,
+        freeze_backbone=(args.mode == "poc"),
+        device=device,
+        enable_erb_boost=enable_erb_boost,
+    )
     ref_df3: DF3Core | None = None
     if args.mode != "poc":
         ref_df3 = copy.deepcopy(model.df3).to(device)
@@ -585,17 +736,29 @@ def main() -> None:
         load_weights_into_model(model, args.resume_weights, device=device, prefer_ema=True)
         print(f"[train] loaded weights from {args.resume_weights}", flush=True)
 
-    _configure_mode(model, args.mode)
+    _configure_mode(model, args.mode, unfreeze_enc=unfreeze_enc)
     params = model.count_params()
     print(
-        f"[train] mode={args.mode} device={device} bf16={use_bf16} "
-        f"lr_corr={lr_corr:.2e} lr_dec={lr_dec:.2e} trust={trust_weight:.3f} params={params}",
+        f"[train] mode={args.mode} curriculum={args.curriculum} erb_boost={enable_erb_boost} "
+        f"device={device} bf16={use_bf16} "
+        f"lr_corr={lr_corr:.2e} lr_dec={lr_dec:.2e} lr_enc={lr_enc:.2e} trust={trust_weight:.3f} params={params}",
         flush=True,
     )
 
-    criterion = SuiteFilterLoss(trust_weight=trust_weight).to(device)
+    criterion = SuiteFilterLoss(
+        trust_weight=trust_weight,
+        w_eq_env=0.22 if args.curriculum == "m1" else 0.0,
+        w_tail=0.16 if args.curriculum == "m1" else 0.0,
+    ).to(device)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = _build_optimizer(model, args.mode, lr_corr=lr_corr, lr_dec=lr_dec, weight_decay=args.weight_decay)
+    optimizer = _build_optimizer(
+        model,
+        args.mode,
+        lr_corr=lr_corr,
+        lr_dec=lr_dec,
+        lr_enc=lr_enc,
+        weight_decay=args.weight_decay,
+    )
     eta_min = min(g["lr"] for g in optimizer.param_groups) * 0.05
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=eta_min)
     ema = ModelEMA(model, decay=args.ema_decay)
@@ -623,8 +786,18 @@ def main() -> None:
         history = list(ckpt.get("history", []))
 
     if args.smoke:
-        train_ds = SyntheticSmokeDataset(size=args.epoch_size, segment_sec=args.segment_sec, seed=args.seed)
-        dev_ds = SyntheticSmokeDataset(size=8, segment_sec=args.segment_sec, seed=args.seed + 1000)
+        train_ds = SyntheticSmokeDataset(
+            size=args.epoch_size,
+            segment_sec=args.segment_sec,
+            seed=args.seed,
+            curriculum=args.curriculum,
+        )
+        dev_ds = SyntheticSmokeDataset(
+            size=10 if args.curriculum == "m1" else 8,
+            segment_sec=args.segment_sec,
+            seed=args.seed + 1000,
+            curriculum=args.curriculum,
+        )
     else:
         manifests = args.data_dir / "manifests"
         clean_src = manifests / "clean.jsonl"
@@ -637,12 +810,14 @@ def main() -> None:
             rir_source=rir_arg,
             segment_sec=args.segment_sec,
             epoch_size=args.epoch_size,
+            curriculum=args.curriculum,
         )
         dev_ds = FixedDevDataset(
             clean_source=clean_src,
             noise_source=noise_src,
             rir_source=rir_arg,
             segment_sec=args.segment_sec,
+            curriculum=args.curriculum,
         )
 
     train_loader = DataLoader(
@@ -681,9 +856,11 @@ def main() -> None:
         agg: Dict[str, float] = {}
         steps = 0
 
-        for noisy, clean, _ in train_loader:
+        for noisy, clean, bucket_ids in train_loader:
             noisy = noisy.to(device, non_blocking=True)
             clean = clean.to(device, non_blocking=True)
+            no_anchor = _build_no_anchor_mask(bucket_ids, device)
+            rev_mask = bucket_ids.to(device=device) == BUCKET_TO_ID["reverb_heavy"]
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 est, aux = model(noisy, return_aux=True)
 
@@ -692,7 +869,14 @@ def main() -> None:
             else:
                 ref_wav = aux["df3_wav"]
 
-            loss_base, stats = criterion(est, clean, noisy, df3_wav=ref_wav)
+            loss_base, stats = criterion(
+                est,
+                clean,
+                noisy,
+                df3_wav=ref_wav,
+                no_anchor_mask=no_anchor,
+                reverb_mask=rev_mask,
+            )
             if not torch.isfinite(loss_base):
                 continue
 
@@ -787,6 +971,11 @@ def main() -> None:
         ckpt_payload = {
             "epoch": epoch,
             "mode": args.mode,
+            "curriculum": args.curriculum,
+            "erb_boost": enable_erb_boost,
+            "max_atten": model.correction.max_atten,
+            "max_boost": model.correction.max_boost,
+            "max_eq_db": model.correction.max_eq_db,
             "model": model.state_dict(),
             "ema": ema.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -838,8 +1027,18 @@ def main() -> None:
             f"{row['delta_vbd_bak'] or 0:+.3f} "
             f"dRestBAK={row['delta_rest_bak'] or 0:+.3f} "
             f"dSISNR={row['delta_sisnr_db'] or 0:+.3f}dB "
-            f"score={score:+.3f} ({ep_sec:.1f}s)"
         )
+        if row.get("reverb_sisnr_db") is not None:
+            msg += (
+                f"dRev={row['delta_reverb_sisnr_db'] or 0:+.2f}dB/"
+                f"{row['delta_reverb_pesq'] or 0:+.3f} "
+            )
+        if row.get("muffled_sisnr_db") is not None:
+            msg += (
+                f"dMuf={row['delta_muffled_sisnr_db'] or 0:+.2f}dB/"
+                f"LSD{row['delta_muffled_hf_lsd_improve_db'] or 0:+.2f}dB "
+            )
+        msg += f"score={score:+.3f} ({ep_sec:.1f}s)"
         if brutal_stats is not None:
             msg += (
                 f" | brutal={brutal_stats['brutal_sig']:.3f}/"

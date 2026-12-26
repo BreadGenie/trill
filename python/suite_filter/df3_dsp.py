@@ -144,7 +144,7 @@ def _unit_norm_loop(spec_ri: Tensor, init_state: Tensor, alpha: float) -> Tensor
     one_minus_alpha = 1.0 - alpha
     for t in range(t_len):
         x = spec_ri[:, t, :, :]
-        mag = torch.sqrt(x[..., 0] * x[..., 0] + x[..., 1] * x[..., 1])
+        mag = torch.sqrt(x[..., 0] * x[..., 0] + x[..., 1] * x[..., 1] + 1e-24)
         state = mag * one_minus_alpha + state * alpha
         denom = torch.sqrt(state).clamp_min(1e-12)
         out[:, t, :, :] = x / denom.unsqueeze(-1)

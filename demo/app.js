@@ -1,12 +1,41 @@
-import { createTrillWorklet } from '../dist/index.js'
+import { createSpeakerEnroller, createTrillWorklet } from '../dist/index.js'
 
 const SAMPLE_RATE = 48000
 const HOP_SIZE = 480
 const WORKLET_DELAY_SAMPLES = 4 * HOP_SIZE
 const CROSSFADE_SECONDS = 0.012
+const ENROLL_MAX_SECONDS = 4.5
+const ENROLL_FILE_MAX_SAMPLES = 10 * SAMPLE_RATE
 const RECORDER_PROCESSOR_NAME = 'trill-demo-recorder'
 const ASSETS_BASE_URL = new URL('../assets/', import.meta.url).href.replace(/\/+$/, '')
 const RECORDER_WORKLET_URL = new URL('./recorder-worklet.js', import.meta.url).href
+
+const MODELS = {
+  v5: {
+    id: 'v5',
+    label: 'Trill v5',
+    short: 'v5',
+    weightsFile: 'trill_v5.sflt',
+    experimental: false,
+    supportsVoiceLock: false,
+  },
+  m2: {
+    id: 'm2',
+    label: 'Trill v6 M2',
+    short: 'v6-m2',
+    weightsFile: 'trill_v6_m2.sflt',
+    experimental: true,
+    supportsVoiceLock: true,
+  },
+  m3: {
+    id: 'm3',
+    label: 'Trill v6 M3',
+    short: 'v6-m3',
+    weightsFile: 'trill_v6_m3.sflt',
+    experimental: true,
+    supportsVoiceLock: true,
+  },
+}
 
 const BAR_WIDTH = 2
 const BAR_PITCH = 3
@@ -18,6 +47,18 @@ const MAX_VOICE_LEVEL = 0.15
 const byId = (id) => document.getElementById(id)
 const dom = {
   themeToggle: byId('themeToggle'),
+  modelTabs: byId('modelTabs'),
+  voiceBar: byId('voiceBar'),
+  voiceDot: byId('voiceDot'),
+  voiceStatus: byId('voiceStatus'),
+  enrollBtn: byId('enrollBtn'),
+  enrollDot: byId('enrollDot'),
+  enrollLabel: byId('enrollLabel'),
+  enrollTimer: byId('enrollTimer'),
+  enrollFileBtn: byId('enrollFileBtn'),
+  enrollFileInput: byId('enrollFileInput'),
+  clearVoiceBtn: byId('clearVoiceBtn'),
+  cleanTrackLabel: byId('cleanTrackLabel'),
   player: byId('player'),
   error: byId('error'),
   captureControls: byId('captureControls'),
@@ -353,9 +394,13 @@ function createNoiseInjector(ctx) {
   }
 }
 
-async function processSamples(samples) {
+async function processSamples(samples, model = MODELS.v5, speakerEmbedding = null) {
   const context = new OfflineAudioContext(1, samples.length + WORKLET_DELAY_SAMPLES, SAMPLE_RATE)
-  const worklet = await createTrillWorklet(context, { baseUrl: ASSETS_BASE_URL })
+  const worklet = await createTrillWorklet(context, {
+    baseUrl: ASSETS_BASE_URL,
+    weightsFile: model.weightsFile,
+    speakerEmbedding: model.supportsVoiceLock ? speakerEmbedding : null,
+  })
   await worklet.ready
   const buffer = context.createBuffer(1, samples.length, SAMPLE_RATE)
   buffer.copyToChannel(samples, 0)
@@ -624,7 +669,8 @@ function createPlayer(card) {
     input.addEventListener('change', () => setSource(input.value))
   }
   downloadBtn.addEventListener('click', () => {
-    const suffix = source === 'raw' ? 'original' : 'trill'
+    const modelShort = take.model?.short || activeModel.short
+    const suffix = source === 'raw' ? 'original' : `trill-${modelShort}`
     downloadBlob(encodeWav(take[source], SAMPLE_RATE), `${take.name}-${suffix}.wav`)
   })
   canvas.addEventListener('pointerdown', (event) => {
@@ -657,7 +703,7 @@ function createPlayer(card) {
     get loaded() {
       return take !== null
     },
-    load({ raw, clean, name }) {
+    load({ raw, clean, name, model }) {
       pause()
       const ctx = getPlaybackContext()
       const length = Math.min(raw.length, clean.length)
@@ -666,7 +712,7 @@ function createPlayer(card) {
         buffers[track] = ctx.createBuffer(1, length, SAMPLE_RATE)
         buffers[track].copyToChannel(samples.subarray(0, length), 0)
       }
-      take = { raw, clean, name, buffers, duration: length / SAMPLE_RATE }
+      take = { raw, clean, name, model, buffers, duration: length / SAMPLE_RATE }
       position = 0
       peaks = null
       timeText.textContent = ''
@@ -692,10 +738,32 @@ function createPlayer(card) {
 const player = createPlayer(dom.player)
 const canvas = dom.player.querySelector('canvas')
 const readout = dom.player.querySelector('[data-role="readout"]')
+const modelInputs = dom.modelTabs.querySelectorAll('input[type="radio"][name="model"]')
 
+let activeModel = MODELS[document.querySelector('#modelTabs input:checked')?.value] || MODELS.v5
 let noiseMode = document.querySelector('#noiseTabs input:checked').value
 let session = null
+let enrollSession = null
+let enrolledVoice = null
+let enrollerPromise = null
+let currentTake = null
+let busy = false
+let reprocessRequest = 0
 let live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
+
+function activeEmbedding() {
+  return activeModel.supportsVoiceLock && enrolledVoice ? enrolledVoice.embedding : null
+}
+
+function getEnroller() {
+  if (!enrollerPromise) {
+    enrollerPromise = createSpeakerEnroller({ baseUrl: ASSETS_BASE_URL }).catch((err) => {
+      enrollerPromise = null
+      throw err
+    })
+  }
+  return enrollerPromise
+}
 
 function renderCard() {
   if (player.loaded) {
@@ -706,15 +774,68 @@ function renderCard() {
   drawTracks(canvas, { raw: live.raw.slice(-count), clean: live.clean.slice(-count), count })
 }
 
-function readoutText(reductionDb) {
-  return reductionDb < 1 ? '' : `−${Math.round(reductionDb)} dB noise`
+function readoutText(reductionDb, sampleKind = null) {
+  const parts = []
+  if (activeModel.experimental) {
+    parts.push(`${activeModel.label} (experimental)`)
+  }
+  if (activeEmbedding()) {
+    parts.push('Voice lock')
+  }
+  if (reductionDb >= 1) {
+    parts.push(`−${Math.round(reductionDb)} dB noise`)
+  }
+  if (sampleKind === 'restoration' && activeModel.id !== 'm3') {
+    parts.push('Try v6 M3 for restoration')
+  }
+  return parts.join(' · ')
+}
+
+function syncModelRadio() {
+  for (const input of modelInputs) {
+    input.checked = input.value === activeModel.id
+  }
+}
+
+function updateModelUi() {
+  syncModelRadio()
+  dom.cleanTrackLabel.textContent = activeModel.label
+  dom.voiceBar.hidden = !activeModel.supportsVoiceLock
+  updateVoiceUi()
+}
+
+function updateVoiceUi() {
+  const enrolling = enrollSession !== null
+  dom.voiceDot.classList.toggle('enrolled', !enrolling && enrolledVoice !== null)
+  dom.voiceDot.classList.toggle('recording', enrolling)
+  dom.enrollDot.hidden = !enrolling
+  dom.enrollTimer.hidden = !enrolling
+  dom.enrollLabel.textContent = enrolling ? 'Stop' : enrolledVoice ? 'Re-enroll' : 'Enroll voice'
+  dom.clearVoiceBtn.hidden = enrolling || enrolledVoice === null
+
+  if (enrolling) {
+    dom.voiceStatus.textContent = 'Recording voice…'
+  } else if (enrolledVoice) {
+    dom.voiceStatus.textContent = `Voice lock: Enrolled (${enrolledVoice.detail})`
+  } else {
+    dom.voiceStatus.textContent = 'Voice lock: Off'
+  }
 }
 
 const sampleButtons = dom.samplesMenu.querySelectorAll('[data-sample]')
 
+function setModelControlsDisabled(disabled) {
+  for (const input of modelInputs) input.disabled = disabled
+}
+
 function setLoadingDisabled(disabled) {
   dom.drop.disabled = disabled
   dom.samplesBtn.disabled = disabled
+  setModelControlsDisabled(disabled)
+  dom.enrollBtn.disabled = disabled && !enrollSession
+  dom.enrollFileBtn.disabled = disabled
+  dom.clearVoiceBtn.disabled = disabled
+  dom.recordAgainBtn.disabled = disabled
 }
 
 function markSample(sample) {
@@ -728,13 +849,18 @@ function markSample(sample) {
 
 function setView(view) {
   const recording = view === 'recording'
+  const isBusy = view === 'busy' || busy
   dom.captureControls.hidden = view === 'review'
   dom.reviewControls.hidden = view !== 'review'
-  dom.recordBtn.disabled = view === 'busy'
+  dom.recordBtn.disabled = isBusy || enrollSession !== null
   dom.recordLabel.textContent = recording ? 'Stop' : 'Record'
   dom.recordTimer.hidden = !recording
-  setLoadingDisabled(recording || view === 'busy')
+  setLoadingDisabled(recording || isBusy || enrollSession !== null)
   if (recording) dom.recordTimer.textContent = formatTime(0)
+  // Allow clearing voice lock mid-recording on M2/M3
+  if (recording && !isBusy && enrolledVoice && activeModel.supportsVoiceLock) {
+    dom.clearVoiceBtn.disabled = false
+  }
 }
 
 function describeMicError(error) {
@@ -802,11 +928,12 @@ function onRecordedChunk(raw, clean) {
 }
 
 async function startRecording() {
+  if (busy || session || enrollSession) return
+  busy = true
   setError('')
   player.pause()
-  dom.recordAgainBtn.disabled = true
+  setView(player.loaded ? 'review' : 'busy')
   setLoadingDisabled(true)
-  if (!player.loaded) setView('busy')
 
   const next = { rawChunks: [], cleanChunks: [] }
   try {
@@ -821,7 +948,12 @@ async function startRecording() {
 
     const [, worklet] = await Promise.all([
       context.audioWorklet.addModule(RECORDER_WORKLET_URL),
-      createTrillWorklet(context, { baseUrl: ASSETS_BASE_URL, bypassUntilReady: false }),
+      createTrillWorklet(context, {
+        baseUrl: ASSETS_BASE_URL,
+        weightsFile: activeModel.weightsFile,
+        speakerEmbedding: activeEmbedding(),
+        bypassUntilReady: false,
+      }),
     ])
     next.worklet = worklet
     await worklet.ready
@@ -861,27 +993,29 @@ async function startRecording() {
     for (const track of next.stream.getTracks()) track.onended = () => void stopRecording()
 
     const refocus = document.activeElement === document.body || document.activeElement === dom.recordAgainBtn
+    busy = false
     session = next
+    currentTake = null
     live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
     player.unload()
     markSample(null)
-    readout.textContent = ''
+    readout.textContent = readoutText(0)
     setView('recording')
     if (refocus) dom.recordBtn.focus({ preventScroll: true })
     renderCard()
     next.recorder.port.postMessage({ type: 'start' })
   } catch (error) {
+    busy = false
     session = null
     closeSession(next)
     setView(player.loaded ? 'review' : 'idle')
     setError(describeMicError(error))
-  } finally {
-    dom.recordAgainBtn.disabled = false
   }
 }
 
 async function stopRecording() {
-  if (!session) return
+  if (!session || busy) return
+  busy = true
   const finished = session
   session = null
   setView('busy')
@@ -898,6 +1032,7 @@ async function stopRecording() {
     finished.recorder.port.postMessage({ type: 'stop' })
   })
   closeSession(finished)
+  busy = false
 
   const raw = concatChunks(finished.rawChunks)
   const clean = concatChunks(finished.cleanChunks)
@@ -914,29 +1049,240 @@ async function stopRecording() {
     raw: raw.subarray(0, usable),
     clean: clean.subarray(WORKLET_DELAY_SAMPLES, WORKLET_DELAY_SAMPLES + usable),
   }
-  showTake({ ...take, name: 'recording' })
+  showTake({ ...take, name: 'recording', model: activeModel })
 }
 
-function showTake(take) {
+function showTake(take, { focusPlay = true } = {}) {
+  const stamped = take.model ? take : { ...take, model: activeModel }
+  currentTake = stamped
   setView('review')
-  player.load(take)
-  markSample(take.sample)
+  player.load(stamped)
+  markSample(stamped.sample)
   readout.textContent = readoutText(
-    noiseReductionDb(framePowers(take.raw), framePowers(take.clean)),
+    noiseReductionDb(framePowers(stamped.raw), framePowers(stamped.clean)),
+    stamped.kind,
   )
-  dom.reviewControls.querySelector('[data-role="play"]').focus({ preventScroll: true })
+  if (focusPlay) {
+    dom.reviewControls.querySelector('[data-role="play"]').focus({ preventScroll: true })
+  }
+}
+
+async function reprocessCurrentTake({ prevModel = activeModel, prevVoice = enrolledVoice, restoreModelFocus = false } = {}) {
+  if (!currentTake || busy || session || enrollSession) return
+  const snapshot = currentTake
+  const request = (reprocessRequest += 1)
+  busy = true
+  setError('')
+  player.pause()
+  setView('review')
+  readout.textContent = `Processing with ${activeModel.label}…`
+  try {
+    const clean = await processSamples(snapshot.raw, activeModel, activeEmbedding())
+    if (request !== reprocessRequest || currentTake !== snapshot) return
+    busy = false
+    showTake({ ...snapshot, clean, model: activeModel }, { focusPlay: false })
+  } catch (error) {
+    if (request !== reprocessRequest) return
+    busy = false
+    activeModel = prevModel
+    enrolledVoice = prevVoice
+    updateModelUi()
+    setView('review')
+    readout.textContent = readoutText(
+      noiseReductionDb(framePowers(snapshot.raw), framePowers(snapshot.clean)),
+      snapshot.kind,
+    )
+    setError(error.message || 'Couldn’t switch model.')
+  } finally {
+    if (request === reprocessRequest) {
+      busy = false
+      setView(player.loaded ? 'review' : 'idle')
+      if (restoreModelFocus) {
+        const checked = dom.modelTabs.querySelector('input:checked')
+        checked?.focus({ preventScroll: true })
+      }
+    }
+  }
+}
+
+async function startVoiceEnrollment() {
+  if (busy || session || enrollSession) return
+  busy = true
+  setError('')
+  player.pause()
+  setView(player.loaded ? 'review' : 'busy')
+  dom.voiceStatus.textContent = 'Preparing voice enrollment…'
+
+  const next = { chunks: [], autoStopTimer: 0 }
+  try {
+    // Load speaker encoder before requesting microphone so a fetch/init failure never leaks a stream.
+    await getEnroller()
+    next.stream = await openMicrophone()
+    const AudioCtx = window.AudioContext || window.webkitAudioContext
+    const context = new AudioCtx({ sampleRate: SAMPLE_RATE })
+    next.context = context
+    if (context.state === 'suspended') await context.resume()
+    if (context.sampleRate !== SAMPLE_RATE) {
+      throw new Error(`Voice enrollment needs 48 kHz audio, got ${context.sampleRate} Hz.`)
+    }
+
+    await context.audioWorklet.addModule(RECORDER_WORKLET_URL)
+    next.recorder = new AudioWorkletNode(context, RECORDER_PROCESSOR_NAME, {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+    })
+    const mic = context.createMediaStreamSource(next.stream)
+    mic.connect(next.recorder)
+    next.recorder.connect(context.destination)
+
+    next.recorder.port.onmessage = (event) => {
+      if (event.data?.type !== 'chunk') return
+      next.chunks.push(event.data.raw)
+      if (enrollSession !== next) return
+      const sec = next.chunks.reduce((a, c) => a + c.length, 0) / SAMPLE_RATE
+      dom.enrollTimer.textContent = formatTime(sec)
+      if (sec >= ENROLL_MAX_SECONDS) {
+        void stopVoiceEnrollment()
+      }
+    }
+    for (const track of next.stream.getTracks()) track.onended = () => void stopVoiceEnrollment()
+
+    busy = false
+    enrollSession = next
+    dom.enrollTimer.textContent = formatTime(0)
+    updateVoiceUi()
+    setView(player.loaded ? 'review' : 'idle')
+    dom.enrollBtn.disabled = false
+    next.recorder.port.postMessage({ type: 'start' })
+    next.autoStopTimer = setTimeout(() => void stopVoiceEnrollment(), (ENROLL_MAX_SECONDS + 0.5) * 1000)
+  } catch (error) {
+    busy = false
+    enrollSession = null
+    closeSession(next)
+    updateVoiceUi()
+    setView(player.loaded ? 'review' : 'idle')
+    setError(describeMicError(error))
+  }
+}
+
+async function stopVoiceEnrollment() {
+  if (!enrollSession || busy) return
+  busy = true
+  const finished = enrollSession
+  enrollSession = null
+  clearTimeout(finished.autoStopTimer)
+  setView(player.loaded ? 'review' : 'busy')
+  dom.voiceStatus.textContent = 'Enrolling voice…'
+
+  await new Promise((resolve) => {
+    const fallback = setTimeout(resolve, 250)
+    const collect = finished.recorder.port.onmessage
+    finished.recorder.port.onmessage = (event) => {
+      collect(event)
+      if (event.data?.type !== 'stopped') return
+      clearTimeout(fallback)
+      resolve()
+    }
+    finished.recorder.port.postMessage({ type: 'stop' })
+  })
+  closeSession(finished)
+
+  const prevVoice = enrolledVoice
+  try {
+    const pcm = concatChunks(finished.chunks)
+    const enroller = await getEnroller()
+    const embedding = enroller.enroll(pcm)
+    enrolledVoice = {
+      embedding,
+      detail: `${(pcm.length / SAMPLE_RATE).toFixed(1)}s mic`,
+    }
+    busy = false
+    updateVoiceUi()
+    setView(player.loaded ? 'review' : 'idle')
+    if (currentTake && activeModel.supportsVoiceLock) {
+      await reprocessCurrentTake({ prevModel: activeModel, prevVoice })
+    }
+  } catch (error) {
+    busy = false
+    updateVoiceUi()
+    setView(player.loaded ? 'review' : 'idle')
+    setError(error.message || 'Voice enrollment failed. Speak clearly for 2–4 seconds.')
+  }
+}
+
+async function enrollVoiceFromFile(file) {
+  if (!file || busy || session || enrollSession) return
+  busy = true
+  setError('')
+  player.pause()
+  setView(player.loaded ? 'review' : 'busy')
+  dom.voiceStatus.textContent = 'Enrolling voice…'
+
+  const prevVoice = enrolledVoice
+  try {
+    const [pcmFull, enroller] = await Promise.all([
+      file.arrayBuffer().then(decodeTo48kMono),
+      getEnroller(),
+    ])
+    const pcm = pcmFull.length > ENROLL_FILE_MAX_SAMPLES
+      ? pcmFull.subarray(0, ENROLL_FILE_MAX_SAMPLES)
+      : pcmFull
+    const embedding = enroller.enroll(pcm)
+    const label = file.name.replace(/\.[^.]+$/, '').slice(0, 24) || 'file'
+    enrolledVoice = { embedding, detail: label }
+    busy = false
+    updateVoiceUi()
+    setView(player.loaded ? 'review' : 'idle')
+    if (currentTake && activeModel.supportsVoiceLock) {
+      await reprocessCurrentTake({ prevModel: activeModel, prevVoice })
+    }
+  } catch (error) {
+    busy = false
+    updateVoiceUi()
+    setView(player.loaded ? 'review' : 'idle')
+    setError(error.message || `Couldn’t enroll voice from ${file.name}.`)
+  }
+}
+
+async function clearVoiceEnrollment() {
+  if (!enrolledVoice || busy || enrollSession) return
+  const prevVoice = enrolledVoice
+  enrolledVoice = null
+  updateVoiceUi()
+  if (session?.worklet && activeModel.supportsVoiceLock) {
+    const activeSession = session
+    dom.clearVoiceBtn.disabled = true
+    try {
+      await activeSession.worklet.setSpeakerEmbedding(null)
+    } catch (error) {
+      if (session === activeSession) {
+        enrolledVoice = prevVoice
+        updateVoiceUi()
+        setError(error.message || 'Couldn’t clear voice lock.')
+      }
+    } finally {
+      if (session === activeSession) {
+        setView('recording')
+      }
+    }
+    return
+  }
+  if (currentTake && activeModel.supportsVoiceLock) {
+    await reprocessCurrentTake({ prevModel: activeModel, prevVoice })
+  }
 }
 
 const dropPrompt = dom.dropText.textContent
 
-async function loadAudio({ read, label, name, sample }) {
-  if (session || dom.drop.disabled) return
+async function loadAudio({ read, label, name, sample, kind }) {
+  if (busy || session || enrollSession || dom.drop.disabled) return
+  const request = (reprocessRequest += 1)
+  busy = true
   setError('')
   player.pause()
   dom.dropText.textContent = 'Processing'
-  dom.recordAgainBtn.disabled = true
-  if (player.loaded) setLoadingDisabled(true)
-  else setView('busy')
+  setView(player.loaded ? 'review' : 'busy')
 
   try {
     const raw = await read()
@@ -944,14 +1290,21 @@ async function loadAudio({ read, label, name, sample }) {
       .catch(() => {
         throw new Error(`Couldn’t read ${label}.`)
       })
-    const clean = await processSamples(raw)
-    showTake({ raw, clean, name, sample })
+    const clean = await processSamples(raw, activeModel, activeEmbedding())
+    if (request !== reprocessRequest) return
+    busy = false
+    showTake({ raw, clean, name, sample, kind, model: activeModel })
   } catch (error) {
+    if (request !== reprocessRequest) return
+    busy = false
     setView(player.loaded ? 'review' : 'idle')
     setError(error.message || 'Couldn’t process that file.')
   } finally {
-    dom.dropText.textContent = dropPrompt
-    dom.recordAgainBtn.disabled = false
+    if (request === reprocessRequest) {
+      busy = false
+      dom.dropText.textContent = dropPrompt
+      setView(player.loaded ? 'review' : 'idle')
+    }
   }
 }
 
@@ -966,15 +1319,18 @@ function processFile(file) {
 
 function processSample(button) {
   const sample = button.dataset.sample
+  const file = button.dataset.file || `${sample}.mp3`
+  const kind = button.dataset.kind || null
   void loadAudio({
     read: async () => {
-      const response = await fetch(new URL(`./samples/${sample}.mp3`, import.meta.url))
+      const response = await fetch(new URL(`./samples/${file}`, import.meta.url))
       if (!response.ok) throw new Error(`Sample request failed with ${response.status}`)
       return response.arrayBuffer()
     },
     label: `the ${button.textContent} sample`,
     name: sample,
     sample,
+    kind,
   })
 }
 
@@ -1004,6 +1360,34 @@ dom.themeToggle.addEventListener('click', () => {
 
 dom.recordBtn.addEventListener('click', () => void (session ? stopRecording() : startRecording()))
 dom.recordAgainBtn.addEventListener('click', () => void startRecording())
+
+dom.modelTabs.addEventListener('change', (event) => {
+  const next = MODELS[event.target.value]
+  if (!next || next === activeModel) return
+  if (busy || session || enrollSession) {
+    syncModelRadio()
+    return
+  }
+  const prevModel = activeModel
+  activeModel = next
+  updateModelUi()
+  if (currentTake) {
+    void reprocessCurrentTake({ prevModel, prevVoice: enrolledVoice, restoreModelFocus: true })
+  } else {
+    readout.textContent = readoutText(0)
+  }
+})
+
+dom.enrollBtn.addEventListener('click', () => {
+  void (enrollSession ? stopVoiceEnrollment() : startVoiceEnrollment())
+})
+dom.enrollFileBtn.addEventListener('click', () => dom.enrollFileInput.click())
+dom.enrollFileInput.addEventListener('change', () => {
+  const file = dom.enrollFileInput.files[0]
+  dom.enrollFileInput.value = ''
+  void enrollVoiceFromFile(file)
+})
+dom.clearVoiceBtn.addEventListener('click', () => void clearVoiceEnrollment())
 
 dom.noiseTabs.addEventListener('change', (event) => {
   noiseMode = event.target.value
@@ -1063,4 +1447,5 @@ window.addEventListener('drop', (event) => {
 new ResizeObserver(renderCard).observe(canvas)
 
 setActiveTrack(dom.player, 'both')
+updateModelUi()
 applyTheme(readSavedTheme())

@@ -238,6 +238,7 @@ class Encoder(nn.Module):
         self,
         feat_erb: Tensor,
         feat_spec: Tensor,
+        film: Optional[Dict[str, Tuple[Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         e0 = self.erb_conv0(feat_erb)
         e1 = self.erb_conv1(e0)
@@ -247,7 +248,13 @@ class Encoder(nn.Module):
         c1 = self.df_conv1(c0)
         cemb = self.df_fc_emb(c1.permute(0, 2, 3, 1).flatten(2))
         emb = e3.permute(0, 2, 3, 1).flatten(2) + cemb
+        if film is not None and "enc_pre" in film:
+            g, b = film["enc_pre"]
+            emb = emb * g.unsqueeze(1) + b.unsqueeze(1)
         emb, _ = self.emb_gru(emb)
+        if film is not None and "enc_post" in film:
+            g, b = film["enc_post"]
+            emb = emb * g.unsqueeze(1) + b.unsqueeze(1)
         lsnr = self.lsnr_fc(emb) * self.lsnr_scale + self.lsnr_offset
         return e0, e1, e2, e3, emb, c0, lsnr
 
@@ -288,9 +295,20 @@ class ErbDecoder(nn.Module):
             activation_layer=nn.Sigmoid,
         )
 
-    def forward(self, emb: Tensor, e3: Tensor, e2: Tensor, e1: Tensor, e0: Tensor) -> Tensor:
+    def forward(
+        self,
+        emb: Tensor,
+        e3: Tensor,
+        e2: Tensor,
+        e1: Tensor,
+        e0: Tensor,
+        film: Optional[Dict[str, Tuple[Tensor, Tensor]]] = None,
+    ) -> Tensor:
         b, _, t, f4 = e3.shape
         emb, _ = self.emb_gru(emb)
+        if film is not None and "erb_dec" in film:
+            g, bb = film["erb_dec"]
+            emb = emb * g.unsqueeze(1) + bb.unsqueeze(1)
         emb = emb.view(b, t, f4, -1).permute(0, 3, 1, 2)
         e3 = self.convt3(self.conv3p(e3) + emb)
         e2 = self.convt2(self.conv2p(e2) + e3)
@@ -338,10 +356,18 @@ class DfDecoder(nn.Module):
         )
         self.df_fc_a = nn.Sequential(nn.Linear(df_hidden_dim, 1), nn.Sigmoid())
 
-    def forward(self, emb: Tensor, c0: Tensor) -> Tensor:
+    def forward(
+        self,
+        emb: Tensor,
+        c0: Tensor,
+        film: Optional[Dict[str, Tuple[Tensor, Tensor]]] = None,
+    ) -> Tensor:
         b, t, _ = emb.shape
         c, _ = self.df_gru(emb)
         c = c + self.df_skip(emb)
+        if film is not None and "df_dec" in film:
+            g, bb = film["df_dec"]
+            c = c * g.unsqueeze(1) + bb.unsqueeze(1)
         c0_p = self.df_convp(c0).permute(0, 2, 3, 1)
         c = self.df_out(c).view(b, t, self.df_bins, self.df_out_ch)
         return c + c0_p
@@ -442,6 +468,7 @@ class DF3Core(nn.Module):
         max_db_erb_thresh: float = 30.0,
         max_db_df_thresh: float = 20.0,
         streaming_gru_init: bool = True,
+        film: Optional[Dict[str, Tuple[Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         spec_f = spec_c.to(dtype=torch.complex64)
         feat_erb, feat_spec = compute_df3_features(spec_f, self.erb_fb, nb_df=self.nb_df, alpha=self.norm_alpha)
@@ -449,9 +476,9 @@ class DF3Core(nn.Module):
         feat_spec_p = feat_spec.squeeze(1).permute(0, 3, 1, 2)
 
         if streaming_gru_init and self.conv_lookahead > 0:
-            e0, e1, e2, e3, emb_full, c0, lsnr_full = self.enc(feat_erb, feat_spec_p)
-            m_full = self.erb_dec(emb_full, e3, e2, e1, e0)
-            df_full = self.df_out_transform(self.df_dec(emb_full, c0))
+            e0, e1, e2, e3, emb_full, c0, lsnr_full = self.enc(feat_erb, feat_spec_p, film=film)
+            m_full = self.erb_dec(emb_full, e3, e2, e1, e0, film=film)
+            df_full = self.df_out_transform(self.df_dec(emb_full, c0, film=film))
             la = self.conv_lookahead
             m = F.pad(m_full[:, :, la:, :], (0, 0, 0, la))
             df_coefs = F.pad(df_full[:, :, la:, :, :], (0, 0, 0, 0, 0, la))
@@ -460,9 +487,9 @@ class DF3Core(nn.Module):
         else:
             feat_erb_p = self.pad_feat(feat_erb)
             feat_spec_p = self.pad_feat(feat_spec_p)
-            e0, e1, e2, e3, emb, c0, lsnr = self.enc(feat_erb_p, feat_spec_p)
-            m = self.erb_dec(emb, e3, e2, e1, e0)
-            df_coefs = self.df_out_transform(self.df_dec(emb, c0))
+            e0, e1, e2, e3, emb, c0, lsnr = self.enc(feat_erb_p, feat_spec_p, film=film)
+            m = self.erb_dec(emb, e3, e2, e1, e0, film=film)
+            df_coefs = self.df_out_transform(self.df_dec(emb, c0, film=film))
 
         spec_m = self.mask(spec_ri, m)
         spec_e = self.df_op(spec_ri, df_coefs)

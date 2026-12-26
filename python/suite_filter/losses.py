@@ -81,6 +81,8 @@ class SuiteFilterLoss(nn.Module):
         w_erb_corr: float = 0.06,
         w_anchor: float = 0.10,
         w_resid: float = 0.06,
+        w_eq_env: float = 0.0,
+        w_tail: float = 0.0,
         trust_weight: float = 0.0,
         sisdr_cap_db: float = 30.0,
         high_snr_anchor_db: float = 12.0,
@@ -93,6 +95,8 @@ class SuiteFilterLoss(nn.Module):
         scale_anchor_mag: float = 87.0,
         scale_anchor_sisdr: float = 1.0 / 20.0,
         scale_resid: float = 32.0,
+        scale_eq_env: float = 1.0 / 6.0,
+        scale_tail: float = 1.0 / 10.0,
         scale_trust: float = 34.0,
         noise_only_energy_weight: float = 0.25,
     ):
@@ -108,6 +112,8 @@ class SuiteFilterLoss(nn.Module):
         self.w_erb_corr = w_erb_corr
         self.w_anchor = w_anchor
         self.w_resid = w_resid
+        self.w_eq_env = w_eq_env
+        self.w_tail = w_tail
         self.trust_weight = trust_weight
         self.sisdr_cap_db = sisdr_cap_db
         self.high_snr_anchor_db = high_snr_anchor_db
@@ -120,6 +126,8 @@ class SuiteFilterLoss(nn.Module):
         self.scale_anchor_mag = scale_anchor_mag
         self.scale_anchor_sisdr = scale_anchor_sisdr
         self.scale_resid = scale_resid
+        self.scale_eq_env = scale_eq_env
+        self.scale_tail = scale_tail
         self.scale_trust = scale_trust
         self.noise_only_energy_weight = noise_only_energy_weight
 
@@ -131,6 +139,21 @@ class SuiteFilterLoss(nn.Module):
 
         widths = erb_widths(sample_rate, FFT_SIZE, NB_ERB, 2)
         self.register_buffer("erb_fb", build_erb_fb(widths, normalized=True, inverse=False), persistent=False)
+        # Center frequency (Hz) of each ERB band for speech-presence / HF EQ weighting.
+        centers = []
+        cur_bin = 0
+        hz_per_bin = float(sample_rate) / float(FFT_SIZE)
+        for w in widths:
+            centers.append((cur_bin + 0.5 * float(w)) * hz_per_bin)
+            cur_bin += int(w)
+        erb_hz = torch.tensor(centers, dtype=torch.float32)
+        # Emphasize 2..10 kHz brightness/presence and 150..500 Hz mud control.
+        eq_band_w = torch.ones(NB_ERB, dtype=torch.float32)
+        eq_band_w = torch.where((erb_hz >= 2000.0) & (erb_hz <= 10000.0), torch.full_like(eq_band_w, 2.2), eq_band_w)
+        eq_band_w = torch.where((erb_hz >= 150.0) & (erb_hz <= 500.0), torch.full_like(eq_band_w, 1.4), eq_band_w)
+        eq_band_w = torch.where(erb_hz > 14000.0, torch.full_like(eq_band_w, 0.4), eq_band_w)
+        self.register_buffer("eq_band_w", eq_band_w, persistent=False)
+        self.register_buffer("erb_hz", erb_hz, persistent=False)
 
     def _get_win(self, n_fft: int, device: torch.device) -> Tensor:
         return getattr(self, f"win_{n_fft}").to(device=device, dtype=torch.float32)
@@ -254,6 +277,7 @@ class SuiteFilterLoss(nn.Module):
         tgt: Tensor,
         noisy: Tensor,
         df3_wav: Tensor | None,
+        no_anchor_mask: Tensor | None = None,
     ) -> Tensor:
         if df3_wav is None:
             return torch.zeros((), device=est.device, dtype=torch.float32)
@@ -262,6 +286,8 @@ class SuiteFilterLoss(nn.Module):
         n_pow = noise.square().mean(dim=-1)
         snr_db = 10.0 * torch.log10((s_pow + 1e-12) / (n_pow + 1e-12))
         high_snr = (s_pow.sqrt() > 1e-4) & (snr_db >= self.high_snr_anchor_db)
+        if no_anchor_mask is not None:
+            high_snr = high_snr & (~no_anchor_mask.to(device=est.device, dtype=torch.bool))
         if not high_snr.any():
             return torch.zeros((), device=est.device, dtype=torch.float32)
         with torch.no_grad():
@@ -271,10 +297,88 @@ class SuiteFilterLoss(nn.Module):
         sisdr_hinge = F.relu(sisdr_df3 - sisdr_est_per_clip[high_snr]) * self.scale_anchor_sisdr
         return (mag_hinge + 0.5 * sisdr_hinge).mean()
 
-    def _trust_loss(self, est: Tensor, df3_wav: Tensor | None) -> Tensor:
+    def _trust_loss(
+        self,
+        est: Tensor,
+        df3_wav: Tensor | None,
+        no_anchor_mask: Tensor | None = None,
+    ) -> Tensor:
         if df3_wav is None or self.trust_weight <= 0.0:
             return torch.zeros((), device=est.device, dtype=torch.float32)
+        if no_anchor_mask is not None:
+            keep = ~no_anchor_mask.to(device=est.device, dtype=torch.bool)
+            if not keep.any():
+                return torch.zeros((), device=est.device, dtype=torch.float32)
+            return self._complex_stft_loss(est[keep], df3_wav[keep].detach())
         return self._complex_stft_loss(est, df3_wav.detach())
+
+    def _eq_envelope_and_tail_loss(
+        self,
+        est: Tensor,
+        tgt: Tensor,
+        reverb_mask: Tensor | None = None,
+    ) -> Tuple[Tensor, Tensor]:
+        zero = torch.zeros((), device=est.device, dtype=torch.float32)
+        if self.w_eq_env <= 0.0 and self.w_tail <= 0.0:
+            return zero, zero
+
+        tgt_rms = tgt.square().mean(dim=-1).sqrt()
+        active_clip = tgt_rms > 1e-4
+        if not active_clip.any():
+            return zero, zero
+
+        win = self._get_win(FFT_SIZE, est.device)
+        fb = self.erb_fb.to(device=est.device, dtype=torch.float32)
+        s_est = _safe_stft(est, FFT_SIZE, 480, win).transpose(1, 2)  # (B, T, F)
+        s_tgt = _safe_stft(tgt, FFT_SIZE, 480, win).transpose(1, 2)
+        e_est = torch.matmul(s_est.real.square() + s_est.imag.square(), fb)  # (B, T, 32)
+        e_tgt = torch.matmul(s_tgt.real.square() + s_tgt.imag.square(), fb)
+
+        # Frame-level target energy to separate active speech frames from quiet/post-speech reverb-tail frames.
+        frame_tgt_e = e_tgt.mean(dim=-1)  # (B, T)
+        clip_peak_e = frame_tgt_e.amax(dim=-1, keepdim=True).clamp_min(1e-10)
+        speech_frame = (frame_tgt_e > clip_peak_e * 0.02) & active_clip.unsqueeze(-1)  # >-17 dB below peak
+        quiet_frame = (frame_tgt_e < clip_peak_e * 0.005) & active_clip.unsqueeze(-1)  # <-23 dB below peak
+
+        l_eq = zero
+        if self.w_eq_env > 0.0 and speech_frame.any():
+            # Level-normalized per-clip speech-active ERB spectral profile in dB (direct EQ/tilt loss).
+            sf_w = speech_frame.to(dtype=torch.float32).unsqueeze(-1)  # (B, T, 1)
+            sf_den = sf_w.sum(dim=1).clamp_min(1.0)  # (B, 1)
+            prof_est = (e_est * sf_w).sum(dim=1) / sf_den  # (B, 32)
+            prof_tgt = (e_tgt * sf_w).sum(dim=1) / sf_den
+            # Normalize overall energy per clip so loss focuses on spectral shape/EQ balance, not DC loudness.
+            prof_est = prof_est / prof_est.mean(dim=-1, keepdim=True).clamp_min(1e-10)
+            prof_tgt = prof_tgt / prof_tgt.mean(dim=-1, keepdim=True).clamp_min(1e-10)
+            db_est = 10.0 * torch.log10(prof_est + 1e-6)
+            db_tgt = 10.0 * torch.log10(prof_tgt + 1e-6)
+            err_db = db_est - db_tgt  # negative = under-restored
+            hf_mask = (self.erb_hz.to(est.device) >= 2000.0) & (self.erb_hz.to(est.device) <= 10000.0)
+            asym = torch.where((err_db < 0.0) & hf_mask.unsqueeze(0), torch.full_like(err_db, 1.8), torch.ones_like(err_db))
+            bw = self.eq_band_w.to(est.device).unsqueeze(0) * asym
+            # Also add frame-level speech ERB dB matching so transient sibilants/consonants get restored cleanly.
+            f_db_est = 10.0 * torch.log10(e_est + 1e-8)
+            f_db_tgt = 10.0 * torch.log10(e_tgt + 1e-8)
+            f_err = (f_db_est - f_db_tgt).abs() * self.eq_band_w.to(est.device).view(1, 1, -1)
+            frame_l1 = (f_err * sf_w).sum() / (sf_w.sum().clamp_min(1.0) * float(NB_ERB))
+            clip_valid = (speech_frame.sum(dim=1) >= 4).to(dtype=torch.float32)
+            prof_l1 = ((err_db.abs() * bw).mean(dim=-1) * clip_valid).sum() / clip_valid.sum().clamp_min(1.0)
+            l_eq = prof_l1 + 0.35 * frame_l1
+
+        l_tail = zero
+        if self.w_tail > 0.0:
+            q_mask = quiet_frame
+            if reverb_mask is not None:
+                q_mask = q_mask & reverb_mask.to(device=est.device, dtype=torch.bool).unsqueeze(-1)
+            if q_mask.any():
+                # Penalize excess energy in quiet/post-speech windows (reverb tails).
+                db_est_f = 10.0 * torch.log10(e_est.mean(dim=-1) + 1e-9)
+                db_tgt_f = 10.0 * torch.log10(e_tgt.mean(dim=-1) + 1e-9)
+                excess_db = F.relu(db_est_f - db_tgt_f)
+                q_w = q_mask.to(dtype=torch.float32)
+                l_tail = (excess_db * q_w).sum() / q_w.sum().clamp_min(1.0)
+
+        return l_eq, l_tail
 
     def forward(
         self,
@@ -282,6 +386,8 @@ class SuiteFilterLoss(nn.Module):
         tgt: Tensor,
         noisy: Tensor,
         df3_wav: Tensor | None = None,
+        no_anchor_mask: Tensor | None = None,
+        reverb_mask: Tensor | None = None,
     ) -> Tuple[Tensor, Dict[str, float]]:
         with torch.amp.autocast(device_type=est.device.type, enabled=False):
             e = est.float()
@@ -297,8 +403,19 @@ class SuiteFilterLoss(nn.Module):
             l_sisdr = sisdr_raw * self.scale_sisdr
             l_l1 = self._norm_l1_loss(e, t, n) * self.scale_l1
             l_erb = self._erb_corr_loss(e, t) * self.scale_erb_corr
-            l_anchor = self._anchor_loss(mag_per_clip, sisdr_per_clip, e, t, n, d) * self.scale_anchor
-            l_trust = self._trust_loss(e, d) * self.scale_trust
+            l_anchor = self._anchor_loss(
+                mag_per_clip,
+                sisdr_per_clip,
+                e,
+                t,
+                n,
+                d,
+                no_anchor_mask=no_anchor_mask,
+            ) * self.scale_anchor
+            l_trust = self._trust_loss(e, d, no_anchor_mask=no_anchor_mask) * self.scale_trust
+            eq_raw, tail_raw = self._eq_envelope_and_tail_loss(e, t, reverb_mask=reverb_mask)
+            l_eq_env = eq_raw * self.scale_eq_env
+            l_tail = tail_raw * self.scale_tail
 
             total = (
                 self.w_complex * l_complex
@@ -308,6 +425,8 @@ class SuiteFilterLoss(nn.Module):
                 + self.w_erb_corr * l_erb
                 + self.w_anchor * l_anchor
                 + self.w_resid * l_resid
+                + self.w_eq_env * l_eq_env
+                + self.w_tail * l_tail
                 + self.trust_weight * l_trust
             )
             stats = {
@@ -319,6 +438,8 @@ class SuiteFilterLoss(nn.Module):
                 "erb_corr": float(l_erb.detach().item()),
                 "anchor": float(l_anchor.detach().item()),
                 "resid": float(l_resid.detach().item()),
+                "eq_env": float(l_eq_env.detach().item()),
+                "tail": float(l_tail.detach().item()),
                 "trust": float(l_trust.detach().item()),
             }
             return total, stats

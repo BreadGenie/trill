@@ -27,6 +27,12 @@ from .streaming import StreamingSuiteFilterV5, extract_fused_params
 
 MAGIC_SFLT = b"SFLT"
 SFLT_VERSION = 5
+SFLT_VERSION_V6 = 6
+FLAG_ERB_BOOST = 1 << 0
+FLAG_SIGNED_EQ = 1 << 1
+FLAG_SPEAKER_FILM = 1 << 2
+FLAG_BWE_DECLIP = 1 << 3
+KNOWN_V6_FLAGS = FLAG_ERB_BOOST | FLAG_SIGNED_EQ | FLAG_SPEAKER_FILM | FLAG_BWE_DECLIP
 HEADER_SIZE = 64
 ALIGN_BYTES = 16
 
@@ -142,18 +148,93 @@ def _tensor_rows_cols(shape: Tuple[int, ...]) -> Tuple[int, int]:
     return rows, cols
 
 
+def _tensor_specs_for_flags(flags: int) -> List[Tuple[str, Tuple[int, ...], int]]:
+    specs = list(TENSOR_SPECS)
+    if (flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)) != 0:
+        if (flags & FLAG_SIGNED_EQ) != 0:
+            corr_in = 512 + 4 * NB_ERB
+            specs[-8] = ("corr.in.w", (64, corr_in), DTYPE_FP16)
+        corr_out = 3 * NB_ERB + 2 * NB_DF
+        specs[-2] = ("corr.out.w", (corr_out, 64), DTYPE_FP16)
+        specs[-1] = ("corr.out.b", (corr_out,), DTYPE_FP32)
+    if (flags & FLAG_SPEAKER_FILM) != 0:
+        specs.extend(
+            [
+                ("spk.film.w1", (128, 128), DTYPE_FP16),
+                ("spk.film.b1", (128,), DTYPE_FP32),
+                ("spk.film.w2", (3712, 128), DTYPE_INT8),
+                ("spk.film.b2", (3712,), DTYPE_FP32),
+            ]
+        )
+    if (flags & FLAG_BWE_DECLIP) != 0:
+        specs.extend(
+            [
+                ("declip.in.w", (16, 4, 5), DTYPE_FP16),
+                ("declip.in.b", (16,), DTYPE_FP32),
+            ]
+        )
+        for bi in range(5):
+            specs.extend(
+                [
+                    (f"declip.b{bi}.dw.w", (16, 1, 5), DTYPE_FP16),
+                    (f"declip.b{bi}.dw.b", (16,), DTYPE_FP32),
+                    (f"declip.b{bi}.pw.w", (16, 16, 1), DTYPE_FP16),
+                    (f"declip.b{bi}.pw.b", (16,), DTYPE_FP32),
+                ]
+            )
+        specs.extend(
+            [
+                ("declip.out.w", (2, 16, 1), DTYPE_FP16),
+                ("declip.out.b", (2,), DTYPE_FP32),
+                ("bwe.in.w", (64, 128), DTYPE_FP16),
+                ("bwe.in.b", (64,), DTYPE_FP32),
+                ("bwe.gru.w_ih_l0", (192, 64), DTYPE_FP16),
+                ("bwe.gru.w_hh_l0", (192, 64), DTYPE_FP16),
+                ("bwe.gru.b_ih_l0", (192,), DTYPE_FP32),
+                ("bwe.gru.b_hh_l0", (192,), DTYPE_FP32),
+                ("bwe.out.w", (99, 64), DTYPE_FP16),
+                ("bwe.out.b", (99,), DTYPE_FP32),
+            ]
+        )
+    return specs
+
+
 def load_v5_checkpoint(df3_zip: Path, ckpt_path: Path) -> SuiteFilterV5:
-    model = SuiteFilterV5.from_df3_zip(df3_zip, freeze_backbone=False)
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    erb_boost = False
+    max_eq_db: float | None = None
     if isinstance(ckpt, dict):
-        if "ema" in ckpt:
-            sd = ckpt["ema"]
-        elif "model" in ckpt:
-            sd = ckpt["model"]
+        if "model" in ckpt:
+            sd = dict(ckpt["model"])
+            if "ema" in ckpt and isinstance(ckpt["ema"], dict):
+                for k, v in ckpt["ema"].items():
+                    if k in sd:
+                        sd[k] = v
+        elif "ema" in ckpt:
+            sd = dict(ckpt["ema"])
         else:
-            sd = ckpt
+            sd = dict(ckpt)
+        if "erb_boost" in ckpt:
+            erb_boost = bool(ckpt["erb_boost"])
+        if "max_eq_db" in ckpt:
+            max_eq_db = float(ckpt["max_eq_db"])
     else:
-        sd = ckpt
+        sd = dict(ckpt)
+    if not erb_boost and "correction.corr_out.bias" in sd:
+        erb_boost = int(sd["correction.corr_out.bias"].shape[0]) == (3 * NB_ERB + 2 * NB_DF)
+    if max_eq_db is None and "correction.corr_in.weight" in sd:
+        in_dim = int(sd["correction.corr_in.weight"].shape[1])
+        max_eq_db = 12.0 if in_dim == (512 + 4 * NB_ERB) else 0.0
+    speaker_film = "spk_film.fc1.weight" in sd
+    bwe_declip = "declip_net.in_conv.weight" in sd and "bwe_head.in_proj.weight" in sd
+    model = SuiteFilterV5.from_df3_zip(
+        df3_zip,
+        freeze_backbone=False,
+        enable_erb_boost=erb_boost,
+        max_eq_db=max_eq_db,
+        enable_speaker_film=speaker_film,
+        enable_bwe_declip=bwe_declip,
+    )
     model.load_state_dict(sd, strict=True)
     model.eval()
     return model
@@ -167,6 +248,17 @@ def export_sflt_v5(
     params = extract_fused_params(model)
     widths = erb_widths(SAMPLE_RATE, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS).astype(np.uint32)
     norm_alpha = float(calc_norm_alpha(SAMPLE_RATE, HOP_SIZE, NORM_TAU))
+    flags = 0
+    if model.signed_eq_enabled:
+        flags |= FLAG_SIGNED_EQ
+    elif model.erb_boost_enabled:
+        flags |= FLAG_ERB_BOOST
+    if model.speaker_film_enabled:
+        flags |= FLAG_SPEAKER_FILM
+    if model.bwe_declip_enabled:
+        flags |= FLAG_BWE_DECLIP
+    version = SFLT_VERSION_V6 if flags != 0 else SFLT_VERSION
+    specs = _tensor_specs_for_flags(flags)
 
     payload = bytearray()
     _align_buf(payload)
@@ -177,8 +269,10 @@ def export_sflt_v5(
     n_fp16 = 0
     n_fp32 = 0
 
-    for name, expected_shape, dtype_code in TENSOR_SPECS:
+    for name, expected_shape, dtype_code in specs:
         t = params[name].detach().float().cpu().numpy()
+        if not np.isfinite(t).all():
+            raise ValueError(f"Tensor {name} contains non-finite values; refusing to export")
         if tuple(t.shape) != expected_shape:
             raise ValueError(f"Tensor {name} shape mismatch: {tuple(t.shape)} vs {expected_shape}")
         rows, cols = _tensor_rows_cols(expected_shape)
@@ -220,7 +314,7 @@ def export_sflt_v5(
     header = struct.pack(
         "<4sIIIIIIIIIIIIfII",
         MAGIC_SFLT,
-        SFLT_VERSION,
+        version,
         SAMPLE_RATE,
         FFT_SIZE,
         HOP_SIZE,
@@ -231,9 +325,9 @@ def export_sflt_v5(
         256,
         256,
         64,
-        len(TENSOR_SPECS),
+        len(specs),
         norm_alpha,
-        0,
+        flags,
         0,
     )
     if len(header) != HEADER_SIZE:
@@ -246,7 +340,9 @@ def export_sflt_v5(
     gz_bytes = gzip.compress(blob, compresslevel=9)
     meta: Dict[str, object] = {
         "format": "SFLT",
-        "version": SFLT_VERSION,
+        "version": version,
+        "flags": flags,
+        "erb_boost": bool(flags & FLAG_ERB_BOOST),
         "quant_scheme": "keep_df_mixed_int8_fp16",
         "sample_rate": SAMPLE_RATE,
         "fft_size": FFT_SIZE,
@@ -257,7 +353,7 @@ def export_sflt_v5(
         "norm_alpha": norm_alpha,
         "raw_bytes": len(blob),
         "gzip_bytes": len(gz_bytes),
-        "counts": {"int8": n_int8, "fp16": n_fp16, "fp32": n_fp32, "total": len(TENSOR_SPECS)},
+        "counts": {"int8": n_int8, "fp16": n_fp16, "fp32": n_fp32, "total": len(specs)},
         "erb_widths": [int(x) for x in widths.tolist()],
         "tensors": manifest_tensors,
     }
@@ -294,8 +390,12 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
         _flags,
         _reserved,
     ) = struct.unpack_from("<4sIIIIIIIIIIIIfII", data, 0)
-    if magic != MAGIC_SFLT or version != SFLT_VERSION:
+    if magic != MAGIC_SFLT or version not in (SFLT_VERSION, SFLT_VERSION_V6):
         raise ValueError(f"Invalid SFLT header: magic={magic!r}, version={version}")
+    flags = 0 if version == SFLT_VERSION else int(_flags)
+    if (flags & ~KNOWN_V6_FLAGS) != 0:
+        raise ValueError(f"Unsupported SFLT v6 flags: {flags:#x}")
+    specs = _tensor_specs_for_flags(flags)
     if (sr, fft_size, hop_size, nb_erb, nb_df, df_order) != (
         SAMPLE_RATE,
         FFT_SIZE,
@@ -307,8 +407,8 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
         raise ValueError("Unexpected SFLT model dimensions")
     if (conv_ch, emb_hidden, df_hidden, corr_hidden) != (64, 256, 256, 64):
         raise ValueError("Unexpected SFLT hidden dimensions")
-    if num_tensors != len(TENSOR_SPECS):
-        raise ValueError(f"Expected {len(TENSOR_SPECS)} tensors, got {num_tensors}")
+    if num_tensors != len(specs):
+        raise ValueError(f"Expected {len(specs)} tensors, got {num_tensors}")
 
     pos = HEADER_SIZE
     pos = _align_pos(pos)
@@ -316,7 +416,7 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
     pos += nb_erb * 4
 
     params: Dict[str, Tensor] = {}
-    for name, expected_shape, expected_dtype in TENSOR_SPECS:
+    for name, expected_shape, expected_dtype in specs:
         pos = _align_pos(pos)
         dtype_code, rows, cols, _res = struct.unpack_from("<IIII", data, pos)
         pos += 16
@@ -349,7 +449,11 @@ def load_exported_streaming(bin_path: Path) -> StreamingSuiteFilterV5:
     if pos != len(data):
         raise ValueError(f"Trailing bytes in SFLT file: pos={pos}, len={len(data)}")
 
-    engine = StreamingSuiteFilterV5(params, widths=widths)
+    engine = StreamingSuiteFilterV5(
+        params,
+        widths=widths,
+        enable_erb_boost=bool(flags & (FLAG_ERB_BOOST | FLAG_SIGNED_EQ)),
+    )
     engine.norm_alpha = float(norm_alpha)
     return engine
 
@@ -360,6 +464,7 @@ def export_golden_vectors(
     out_path: Path,
     num_frames: int = 48,
     offset_sec: float = 1.0,
+    spk_emb: np.ndarray | None = None,
 ) -> Dict[str, object]:
     audio, sr = sf.read(str(wav_path), dtype="float32")
     if audio.ndim > 1:
@@ -373,22 +478,27 @@ def export_golden_vectors(
     inp = audio[start : start + n_pcm].astype(np.float32, copy=True)
 
     engine = load_exported_streaming(bin_path)
+    if spk_emb is not None:
+        engine.set_speaker_embedding(spk_emb)
     out = np.zeros_like(inp)
     for t in range(num_frames):
         s = t * HOP_SIZE
         out[s : s + HOP_SIZE] = engine.process_frame(inp[s : s + HOP_SIZE])
 
-    header = struct.pack("<4sIIIII", MAGIC_ERGV, ERGV_VERSION, num_frames, HOP_SIZE, SAMPLE_RATE, 0)
+    flags = 1 if spk_emb is not None else 0
+    header = struct.pack("<4sIIIII", MAGIC_ERGV, ERGV_VERSION, num_frames, HOP_SIZE, SAMPLE_RATE, flags)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(header + inp.astype("<f4").tobytes() + out.astype("<f4").tobytes())
+    extra = spk_emb.astype("<f4").tobytes() if spk_emb is not None else b""
+    out_path.write_bytes(header + extra + inp.astype("<f4").tobytes() + out.astype("<f4").tobytes())
     return {
         "path": str(out_path),
         "num_frames": num_frames,
         "hop_len": HOP_SIZE,
         "sample_rate": SAMPLE_RATE,
+        "has_spk_emb": spk_emb is not None,
         "input_rms": float(np.sqrt(np.mean(inp * inp))),
         "output_rms": float(np.sqrt(np.mean(out * out))),
-        "bytes": len(header) + inp.nbytes + out.nbytes,
+        "bytes": len(header) + len(extra) + inp.nbytes + out.nbytes,
     }
 
 
