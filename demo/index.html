@@ -22,9 +22,12 @@
       <symbol id="icon-pause" viewBox="0 0 24 24">
         <path d="M6.5 4h3a.8.8 0 0 1 .8.8v14.4a.8.8 0 0 1-.8.8h-3a.8.8 0 0 1-.8-.8V4.8a.8.8 0 0 1 .8-.8Zm8 0h3a.8.8 0 0 1 .8.8v14.4a.8.8 0 0 1-.8.8h-3a.8.8 0 0 1-.8-.8V4.8a.8.8 0 0 1 .8-.8Z" fill="currentColor" stroke="none" />
       </symbol>
+      <symbol id="icon-speaker" viewBox="0 0 24 24">
+        <path d="M11 5 6 9H3v6h3l5 4V5ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" />
+      </symbol>
       <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></symbol>
-      <symbol id="icon-download" viewBox="0 0 24 24">
-        <path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5" />
+      <symbol id="icon-more" viewBox="0 0 24 24">
+        <path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3" />
       </symbol>
       <symbol id="icon-moon" viewBox="0 0 24 24">
         <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
@@ -42,20 +45,6 @@
       <header class="header">
         <h1>Trill</h1>
         <div class="header-actions">
-          <div class="tabs model-tabs" id="modelTabs" role="radiogroup" aria-label="Model">
-            <label title="Production default (noise suppression)">
-              <input type="radio" name="model" value="v5" checked />
-              <span>v5</span>
-            </label>
-            <label title="Experimental: dereverb, EQ, and voice lock">
-              <input type="radio" name="model" value="m2" />
-              <span>v6 M2</span>
-            </label>
-            <label title="Experimental: M2 plus declipping and bandwidth extension">
-              <input type="radio" name="model" value="m3" />
-              <span>v6 M3</span>
-            </label>
-          </div>
           <button type="button" class="btn ghost icon-only" id="themeToggle" aria-label="Use dark theme">
             <svg class="icon"><use href="#icon-moon" /></svg>
           </button>
@@ -69,88 +58,90 @@
         </div>
       </header>
 
-      <div class="voice-bar" id="voiceBar" hidden>
-        <div class="voice-info">
-          <span class="voice-dot" id="voiceDot" aria-hidden="true"></span>
-          <span class="voice-status" id="voiceStatus" role="status" aria-live="polite">Voice lock: Off</span>
-        </div>
-        <div class="voice-actions">
-          <button type="button" class="btn subtle" id="enrollBtn">
-            <span class="record-dot" id="enrollDot" aria-hidden="true" hidden></span>
-            <span id="enrollLabel">Enroll voice</span>
-            <span class="timer" id="enrollTimer" hidden>00:00</span>
-          </button>
-          <button type="button" class="btn ghost" id="enrollFileBtn">From file</button>
-          <button type="button" class="btn ghost" id="clearVoiceBtn" hidden>Clear</button>
-          <input type="file" id="enrollFileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
-        </div>
-      </div>
-
       <main>
         <section id="player" aria-label="Record and compare">
-          <div class="tracks">
-            <div class="track-labels" aria-hidden="true">
-              <span data-track="raw">Original</span>
-              <span data-track="clean" id="cleanTrackLabel">Trill v5</span>
+          <div class="tracks" id="tracks">
+            <div class="track-labels" role="radiogroup" aria-label="Listen to">
+              <label class="lane" data-track="raw">
+                <input type="radio" name="source" value="raw" disabled />
+                <span><svg class="icon"><use href="#icon-speaker" /></svg>Original</span>
+              </label>
+              <label class="lane" data-track="standard">
+                <input type="radio" name="source" value="standard" checked disabled />
+                <span><svg class="icon"><use href="#icon-speaker" /></svg>Standard</span>
+              </label>
+              <label class="lane" data-track="preview">
+                <input type="radio" name="source" value="preview" disabled />
+                <span><svg class="icon"><use href="#icon-speaker" /></svg>Preview</span>
+                <small id="voiceStatus" hidden>My voice</small>
+              </label>
             </div>
             <canvas data-role="canvas"></canvas>
           </div>
 
           <div class="controls">
-            <div class="control-group" id="captureControls">
-              <button type="button" class="btn solid" id="recordBtn">
+            <button type="button" class="btn solid" id="recordBtn">
+              <span class="record-dot" aria-hidden="true"></span>
+              <span id="recordLabel">Record</span>
+            </button>
+            <button type="button" class="btn solid play" data-role="play" hidden>
+              <svg class="icon"><use href="#icon-play" /></svg>
+              <span>Play</span>
+            </button>
+            <button type="button" class="btn subtle menu-trigger" id="samplesBtn" popovertarget="samplesMenu" aria-haspopup="menu">
+              Samples
+              <svg class="icon"><use href="#icon-chevron" /></svg>
+            </button>
+            <button type="button" class="btn subtle menu-trigger" id="noiseBtn" popovertarget="noiseMenu" aria-haspopup="menu" hidden>
+              <span id="noiseLabel">Noise: AC</span>
+              <svg class="icon"><use href="#icon-chevron" /></svg>
+            </button>
+
+            <div class="secondary" id="reviewActions" hidden>
+              <button type="button" class="btn subtle" id="enrollStopBtn" hidden>
                 <span class="record-dot" aria-hidden="true"></span>
-                <span id="recordLabel">Record</span>
-                <span class="timer" id="recordTimer" hidden>00:00</span>
+                Speak
+                <span class="timer" id="enrollTimer" aria-hidden="true"></span>
               </button>
-
-              <div class="noise">
-                <span class="control-label" id="noiseLabel">Add noise</span>
-                <div class="tabs" id="noiseTabs" role="radiogroup" aria-labelledby="noiseLabel">
-                  <label><input type="radio" name="noise" value="off" /><span>None</span></label>
-                  <label><input type="radio" name="noise" value="ac" checked /><span>AC</span></label>
-                  <label><input type="radio" name="noise" value="crowd" /><span>Cafe</span></label>
-                  <label><input type="radio" name="noise" value="keyboard" /><span>Keys</span></label>
-                </div>
-              </div>
-            </div>
-
-            <div class="control-group" id="reviewControls" hidden>
-              <button type="button" class="btn solid play" data-role="play">
-                <svg class="icon"><use href="#icon-play" /></svg>
-                <span>Play</span>
-              </button>
-              <div class="tabs" role="radiogroup" aria-label="Listen to">
-                <label><input type="radio" name="source" value="raw" /><span>Original</span></label>
-                <label><input type="radio" name="source" value="clean" checked /><span>Trill</span></label>
-              </div>
               <button type="button" class="btn subtle" id="recordAgainBtn">
                 <span class="record-dot" aria-hidden="true"></span>
                 Record
               </button>
-              <button type="button" class="btn ghost icon-only" data-role="download" aria-label="Download">
-                <svg class="icon"><use href="#icon-download" /></svg>
+              <button type="button" class="btn ghost icon-only" id="moreBtn" popovertarget="moreMenu" aria-haspopup="menu" aria-label="More">
+                <svg class="icon"><use href="#icon-more" /></svg>
               </button>
             </div>
 
-            <button type="button" class="btn subtle samples-trigger" id="samplesBtn" popovertarget="samplesMenu" aria-haspopup="menu">
-              <span id="samplesLabel">Samples</span>
-              <svg class="icon"><use href="#icon-chevron" /></svg>
-            </button>
+            <div class="menu" id="moreMenu" popover role="menu" aria-label="More">
+              <button type="button" role="menuitem" id="moreSamplesBtn" aria-haspopup="menu">Samples</button>
+              <button type="button" role="menuitem" id="openFileBtn">Open audio file</button>
+              <button type="button" role="menuitem" id="downloadBtn">Download</button>
+              <button type="button" role="menuitemcheckbox" aria-checked="false" id="voiceBtn">Keep only my voice</button>
+            </div>
+            <div class="menu" id="noiseMenu" popover role="menu" aria-label="Noise added to your recording">
+              <button type="button" role="menuitemradio" aria-checked="false" data-noise="off">None</button>
+              <button type="button" role="menuitemradio" aria-checked="true" data-noise="ac">AC</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-noise="crowd">Cafe</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-noise="keyboard">Keys</button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-noise="echo">Echo</button>
+            </div>
             <div class="menu" id="samplesMenu" popover role="menu" aria-label="Samples">
               <div class="menu-heading" role="presentation">Noise</div>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="cafe" data-file="cafe.mp3">Cafe</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="keyboard" data-file="keyboard.mp3">Keyboard</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="vacuum" data-file="vacuum.mp3">Vacuum</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="dog" data-file="dog.mp3">Dog</button>
-              <div class="menu-heading" role="presentation">Restoration (v6 M3)</div>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="phone" data-file="phone.mp3" data-kind="restoration">8 kHz Phone</button>
-              <button type="button" role="menuitemradio" aria-checked="false" data-sample="clipped" data-file="clipped.wav" data-kind="restoration">Clipped Mic</button>
+              <button type="button" role="menuitem" data-sample="cafe" data-file="cafe.mp3">Cafe</button>
+              <button type="button" role="menuitem" data-sample="keyboard" data-file="keyboard.mp3">Keyboard</button>
+              <button type="button" role="menuitem" data-sample="vacuum" data-file="vacuum.mp3">Vacuum</button>
+              <button type="button" role="menuitem" data-sample="dog" data-file="dog.mp3">Dog</button>
+              <div class="menu-heading" role="presentation">Restoration</div>
+              <button type="button" role="menuitem" data-sample="phone" data-file="phone.mp3" data-kind="restoration">8 kHz phone</button>
+              <button type="button" role="menuitem" data-sample="clipped" data-file="clipped.wav" data-kind="restoration">Clipped mic</button>
+              <div class="menu-heading" role="presentation">Echo</div>
+              <button type="button" role="menuitem" data-sample="echo-far" data-file="echo-far.flac" data-kind="aec">Caller only</button>
+              <button type="button" role="menuitem" data-sample="echo-doubletalk" data-file="echo-doubletalk.flac" data-kind="aec">Both talking</button>
             </div>
           </div>
 
           <div class="readout">
-            <span data-role="readout"></span>
+            <span data-role="readout" aria-live="polite"></span>
             <span class="time" data-role="time"></span>
           </div>
           <p class="error" id="error" role="alert" hidden></p>
@@ -162,9 +153,55 @@
             <path d="M28 5v7a4 4 0 0 0 4 4h7" />
             <path class="drop-wave" d="M16 28v3M20 25v9M24 22v15M28 26v7M32 28v3" />
           </svg>
-          <span id="dropText" aria-live="polite">Drop an audio file or click to choose</span>
+          <span>Drop an audio file or click to choose</span>
         </button>
         <input type="file" id="fileInput" accept=".wav,.mp3,.m4a,.ogg,.webm,audio/*" hidden />
+
+        <section class="about" aria-label="How Trill works">
+          <p class="about-lead">
+            Record or pick a sample, then click a waveform to hear it. Audio stays in your browser.
+          </p>
+          <p>
+            Trill runs on a dedicated browser audio thread (<code>AudioWorklet</code>) in Rust
+            compiled to WebAssembly with SIMD, processing 48&nbsp;kHz audio in 10&nbsp;ms slices
+            with 40&nbsp;ms of delay.
+          </p>
+          <dl class="about-list">
+            <div>
+              <dt>Standard</dt>
+              <dd>
+                Removes background noise with a compact 8&#8209;bit (INT8) neural filter
+                (~3&nbsp;MB) over 32 hearing&#8209;scaled frequency bands (ERB) plus fine phase
+                detail.
+              </dd>
+            </div>
+            <div>
+              <dt>Preview</dt>
+              <dd>
+                Adds room dereverberation and tone balance, repairs hard&#8209;clipped peaks on the
+                fly, and synthesizes missing harmonics to restore thin 8 or 16&nbsp;kHz phone audio
+                up to 48&nbsp;kHz (try the <strong>Restoration</strong> samples).
+              </dd>
+            </div>
+            <div>
+              <dt>Echo</dt>
+              <dd>
+                Blue in <strong>Original</strong> is the caller’s voice, leaking from your speakers
+                into your mic. <strong>Preview</strong> finds the speaker&#8209;to&#8209;mic delay
+                (0–420&nbsp;ms, GCC&#8209;PHAT), cancels the room echo with a two&#8209;path adaptive
+                filter, and strips leftover speaker distortion with a 39K&#8209;weight neural pass.
+              </dd>
+            </div>
+            <div>
+              <dt>My voice</dt>
+              <dd>
+                <strong>Keep only my voice</strong> is under ⋯ once a clip is loaded. It turns a few seconds of your voice into a
+                128&#8209;number voiceprint that steers <strong>Preview</strong>’s layers (FiLM) so
+                your voice comes through while nearby speakers fade out.
+              </dd>
+            </div>
+          </dl>
+        </section>
       </main>
     </div>
 

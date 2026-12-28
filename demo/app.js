@@ -5,74 +5,52 @@ const HOP_SIZE = 480
 const WORKLET_DELAY_SAMPLES = 4 * HOP_SIZE
 const CROSSFADE_SECONDS = 0.012
 const ENROLL_MAX_SECONDS = 4.5
-const ENROLL_FILE_MAX_SAMPLES = 10 * SAMPLE_RATE
 const RECORDER_PROCESSOR_NAME = 'trill-demo-recorder'
 const ASSETS_BASE_URL = new URL('../assets/', import.meta.url).href.replace(/\/+$/, '')
 const RECORDER_WORKLET_URL = new URL('./recorder-worklet.js', import.meta.url).href
 
 const MODELS = {
-  v5: {
-    id: 'v5',
-    label: 'Trill v5',
-    short: 'v5',
-    weightsFile: 'trill_v5.sflt',
-    experimental: false,
-    supportsVoiceLock: false,
-  },
-  m2: {
-    id: 'm2',
-    label: 'Trill v6 M2',
-    short: 'v6-m2',
-    weightsFile: 'trill_v6_m2.sflt',
-    experimental: true,
-    supportsVoiceLock: true,
-  },
-  m3: {
-    id: 'm3',
-    label: 'Trill v6 M3',
-    short: 'v6-m3',
-    weightsFile: 'trill_v6_m3.sflt',
-    experimental: true,
-    supportsVoiceLock: true,
-  },
+  standard: { weightsFile: 'trill_v5.sflt', supportsVoiceLock: false, supportsAec: false },
+  preview: { weightsFile: 'trill_v6_m4.sflt', supportsVoiceLock: true, supportsAec: true },
 }
+const TRACKS = ['raw', 'standard', 'preview']
 
+const LIVE_ECHO_GAIN = 0.75
+const LIVE_ECHO_SAMPLE_FILE = 'echo-far.flac'
+
+const MENU_WIDTH = 176
 const BAR_WIDTH = 2
 const BAR_PITCH = 3
 const LIVE_NOISE_WINDOW = 96
 const POWER_FRAME = 2 * HOP_SIZE
+const CALLER_AUDIBLE_PEAK = 0.01
 const MIN_VOICE_LEVEL = 0.003
 const MAX_VOICE_LEVEL = 0.15
 
 const byId = (id) => document.getElementById(id)
 const dom = {
   themeToggle: byId('themeToggle'),
-  modelTabs: byId('modelTabs'),
-  voiceBar: byId('voiceBar'),
-  voiceDot: byId('voiceDot'),
+  voiceBtn: byId('voiceBtn'),
+  enrollStopBtn: byId('enrollStopBtn'),
   voiceStatus: byId('voiceStatus'),
-  enrollBtn: byId('enrollBtn'),
-  enrollDot: byId('enrollDot'),
-  enrollLabel: byId('enrollLabel'),
+  moreBtn: byId('moreBtn'),
+  moreMenu: byId('moreMenu'),
+  downloadBtn: byId('downloadBtn'),
+  recordAgainBtn: byId('recordAgainBtn'),
+  moreSamplesBtn: byId('moreSamplesBtn'),
+  openFileBtn: byId('openFileBtn'),
+  reviewActions: byId('reviewActions'),
   enrollTimer: byId('enrollTimer'),
-  enrollFileBtn: byId('enrollFileBtn'),
-  enrollFileInput: byId('enrollFileInput'),
-  clearVoiceBtn: byId('clearVoiceBtn'),
-  cleanTrackLabel: byId('cleanTrackLabel'),
   player: byId('player'),
   error: byId('error'),
-  captureControls: byId('captureControls'),
-  reviewControls: byId('reviewControls'),
   recordBtn: byId('recordBtn'),
   recordLabel: byId('recordLabel'),
-  recordTimer: byId('recordTimer'),
-  recordAgainBtn: byId('recordAgainBtn'),
-  noiseTabs: byId('noiseTabs'),
+  noiseBtn: byId('noiseBtn'),
+  noiseLabel: byId('noiseLabel'),
+  noiseMenu: byId('noiseMenu'),
   samplesBtn: byId('samplesBtn'),
-  samplesLabel: byId('samplesLabel'),
   samplesMenu: byId('samplesMenu'),
   drop: byId('drop'),
-  dropText: byId('dropText'),
   fileInput: byId('fileInput'),
 }
 
@@ -179,6 +157,24 @@ function noiseReductionDb(rawPowers, cleanPowers) {
   frames.sort((a, b) => a[0] - b[0])
   const quiet = frames.slice(0, Math.ceil(frames.length * 0.2))
   const reductions = quiet
+    .map(([raw, clean]) => 10 * Math.log10(raw / Math.max(clean, 1e-12)))
+    .sort((a, b) => a - b)
+  return Math.max(0, Math.min(60, reductions[Math.floor(reductions.length / 2)]))
+}
+
+function echoReductionDb(rawPowers, cleanPowers, farPowers, { skipFrames = Math.floor((0.6 * SAMPLE_RATE) / POWER_FRAME) } = {}) {
+  const count = Math.min(rawPowers.length, cleanPowers.length, farPowers.length)
+  const frames = []
+  for (let i = skipFrames; i < count; i += 1) {
+    if (farPowers[i] > 1e-4 && rawPowers[i] > 1e-6) {
+      frames.push([rawPowers[i], cleanPowers[i], cleanPowers[i] / rawPowers[i]])
+    }
+  }
+  if (frames.length < 10) return 0
+  // Isolate far-end-only / pause frames where echo attenuation is directly observable.
+  frames.sort((a, b) => a[2] - b[2])
+  const farOnly = frames.slice(0, Math.ceil(frames.length * 0.25))
+  const reductions = farOnly
     .map(([raw, clean]) => 10 * Math.log10(raw / Math.max(clean, 1e-12)))
     .sort((a, b) => a - b)
   return Math.max(0, Math.min(60, reductions[Math.floor(reductions.length / 2)]))
@@ -394,20 +390,38 @@ function createNoiseInjector(ctx) {
   }
 }
 
-async function processSamples(samples, model = MODELS.v5, speakerEmbedding = null) {
+async function processSamples(samples, model, speakerEmbedding = null, farEnd = null) {
+  const useAec = Boolean(model.supportsAec && farEnd)
   const context = new OfflineAudioContext(1, samples.length + WORKLET_DELAY_SAMPLES, SAMPLE_RATE)
   const worklet = await createTrillWorklet(context, {
     baseUrl: ASSETS_BASE_URL,
     weightsFile: model.weightsFile,
     speakerEmbedding: model.supportsVoiceLock ? speakerEmbedding : null,
+    enableAec: useAec,
   })
   await worklet.ready
-  const buffer = context.createBuffer(1, samples.length, SAMPLE_RATE)
-  buffer.copyToChannel(samples, 0)
-  const source = context.createBufferSource()
-  source.buffer = buffer
-  source.connect(worklet.node).connect(context.destination)
-  source.start()
+  const micBuffer = context.createBuffer(1, samples.length, SAMPLE_RATE)
+  micBuffer.copyToChannel(samples, 0)
+  const micSource = context.createBufferSource()
+  micSource.buffer = micBuffer
+
+  if (useAec) {
+    const farAligned = new Float32Array(samples.length)
+    farAligned.set(farEnd.subarray(0, Math.min(farEnd.length, samples.length)))
+    const farBuffer = context.createBuffer(1, samples.length, SAMPLE_RATE)
+    farBuffer.copyToChannel(farAligned, 0)
+    const farSource = context.createBufferSource()
+    farSource.buffer = farBuffer
+    micSource.connect(worklet.node, 0, 0)
+    farSource.connect(worklet.node, 0, 1)
+    worklet.node.connect(context.destination)
+    micSource.start(0)
+    farSource.start(0)
+  } else {
+    micSource.connect(worklet.node).connect(context.destination)
+    micSource.start(0)
+  }
+
   const rendered = await context.startRendering()
   worklet.dispose()
   return rendered.getChannelData(0).slice(WORKLET_DELAY_SAMPLES)
@@ -448,7 +462,58 @@ async function decodeTo48kMono(arrayBuffer) {
   }
 }
 
-function drawTracks(canvas, { raw, clean, count, emphasis, playhead }) {
+async function decodeTo48kStereoPair(arrayBuffer) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext
+  const decodeCtx = new AudioCtx()
+  try {
+    const decoded = await decodeCtx.decodeAudioData(arrayBuffer)
+    if (decoded.numberOfChannels < 2) {
+      throw new Error('Echo sample requires 2 channels (original + caller).')
+    }
+    const srcLen = decoded.length
+    const left = new Float32Array(decoded.getChannelData(0))
+    const right = new Float32Array(decoded.getChannelData(1))
+    if (decoded.sampleRate === SAMPLE_RATE) {
+      return { mic: left, farEnd: right }
+    }
+    const targetLen = Math.max(1, Math.ceil((srcLen / decoded.sampleRate) * SAMPLE_RATE))
+    const offline = new OfflineAudioContext(2, targetLen, SAMPLE_RATE)
+    const stereoBuffer = offline.createBuffer(2, srcLen, decoded.sampleRate)
+    stereoBuffer.copyToChannel(left, 0)
+    stereoBuffer.copyToChannel(right, 1)
+    const source = offline.createBufferSource()
+    source.buffer = stereoBuffer
+    source.connect(offline.destination)
+    source.start(0)
+    const rendered = await offline.startRendering()
+    return {
+      mic: new Float32Array(rendered.getChannelData(0)),
+      farEnd: new Float32Array(rendered.getChannelData(1)),
+    }
+  } finally {
+    void decodeCtx.close()
+  }
+}
+
+let liveEchoRefPromise = null
+function getLiveEchoReference() {
+  if (!liveEchoRefPromise) {
+    liveEchoRefPromise = fetch(new URL(`./samples/${LIVE_ECHO_SAMPLE_FILE}`, import.meta.url))
+      .then((response) => {
+        if (!response.ok) throw new Error(`Echo reference request failed with ${response.status}`)
+        return response.arrayBuffer()
+      })
+      .then(decodeTo48kStereoPair)
+      .then(({ farEnd }) => farEnd)
+      .catch((err) => {
+        liveEchoRefPromise = null
+        throw err
+      })
+  }
+  return liveEchoRefPromise
+}
+
+function drawTracks(canvas, { lanes, kept, count, emphasis, playhead }) {
   const width = canvas.clientWidth
   const height = canvas.clientHeight
   if (width === 0 || height === 0) return
@@ -465,11 +530,11 @@ function drawTracks(canvas, { raw, clean, count, emphasis, playhead }) {
   ctx.clearRect(0, 0, width, height)
 
   let reference = 0.1
-  for (let i = 0; i < raw.length; i += 1) {
-    reference = Math.max(reference, raw[i], clean[i])
+  for (const [, peaks] of lanes) {
+    for (let i = 0; i < peaks.length; i += 1) reference = Math.max(reference, peaks[i])
   }
-  const laneHeight = height / 2
-  const amplitude = laneHeight / 2 - 10
+  const laneHeight = height / lanes.length
+  const amplitude = laneHeight / 2 - 8
   const drawLane = (peaks, middle, fill, idleFill) => {
     const offset = count - peaks.length
     for (let i = 0; i < count; i += 1) {
@@ -480,18 +545,31 @@ function drawTracks(canvas, { raw, clean, count, emphasis, playhead }) {
     }
   }
   const idle = color('--wave-raw-idle')
-  drawLane(raw, laneHeight / 2, color(emphasis === 'clean' ? '--wave-raw-idle' : '--wave-raw'), idle)
-  drawLane(
-    clean,
-    laneHeight * 1.5,
-    color(emphasis === 'raw' ? '--wave-clean-idle' : '--wave-clean'),
-    idle,
-  )
+  lanes.forEach(([track, peaks], index) => {
+    const middle = laneHeight * (index + 0.5)
+    const quiet = emphasis && emphasis !== track ? '-idle' : ''
+    const fill = color(`--wave-${track === 'raw' ? 'raw' : 'clean'}${quiet}`)
+    if (track === 'raw' && kept) {
+      // Echo that Preview removed takes the caller's colour.
+      drawLane(peaks, middle, color(`--wave-far${quiet}`), idle)
+      drawLane(kept, middle, fill, idle)
+    } else {
+      drawLane(peaks, middle, fill, idle)
+    }
+  })
 
   if (playhead !== undefined) {
     ctx.fillStyle = color('--playhead')
     ctx.fillRect(Math.min(width - 1, Math.round(playhead * (count * BAR_PITCH - 1))), 0, 1, height)
   }
+}
+
+// What remains of each original peak while the caller is audible. Elsewhere anything removed is noise, not echo.
+function keptPeaks({ far, raw, clean }, lag = 0) {
+  return raw.map((peak, i) => {
+    const callerAudible = Math.max(far[i], far[i - 1] ?? 0) > CALLER_AUDIBLE_PEAK
+    return callerAudible ? Math.min(peak, clean[i + lag] ?? peak) : peak
+  })
 }
 
 function barCount(canvas) {
@@ -500,7 +578,7 @@ function barCount(canvas) {
 
 function setActiveTrack(card, track) {
   for (const label of card.querySelectorAll('[data-track]')) {
-    label.classList.toggle('active', track === 'both' || label.dataset.track === track)
+    label.classList.toggle('active', track === 'all' || label.dataset.track === track)
   }
 }
 
@@ -519,13 +597,12 @@ function createPlayer(card) {
   const playBtn = role('play')
   const playIcon = playBtn.querySelector('use')
   const playLabel = playBtn.querySelector('span')
-  const downloadBtn = role('download')
   const timeText = role('time')
   const sourceInputs = card.querySelectorAll('input[type="radio"][name="source"]')
 
   let take = null
   let voices = null
-  let source = 'clean'
+  let source = 'standard'
   let position = 0
   let startedAt = 0
   let playing = false
@@ -548,7 +625,13 @@ function createPlayer(card) {
     if (!take) return
     const count = barCount(canvas)
     if (!peaks || peaks.count !== count) {
-      peaks = { count, raw: buildPeaks(take.raw, count), clean: buildPeaks(take.clean, count) }
+      const raw = buildPeaks(take.raw, count)
+      const preview = buildPeaks(take.preview, count)
+      peaks = {
+        count,
+        lanes: [['raw', raw], ['standard', buildPeaks(take.standard, count)], ['preview', preview]],
+        kept: take.far ? keptPeaks({ far: buildPeaks(take.far, count), raw, clean: preview }) : null,
+      }
     }
     drawTracks(canvas, { ...peaks, emphasis: source, playhead: position / take.duration })
     const label = `${formatTime(position)} / ${formatTime(take.duration)}`
@@ -613,7 +696,7 @@ function createPlayer(card) {
 
     const when = ctx.currentTime + 0.01
     voices = {}
-    for (const name of ['raw', 'clean']) {
+    for (const name of TRACKS) {
       const node = ctx.createBufferSource()
       const gain = ctx.createGain()
       node.buffer = take.buffers[name]
@@ -639,7 +722,13 @@ function createPlayer(card) {
       }
     }
     setActiveTrack(card, source)
+    readout.textContent = take.readouts[source]
     render()
+  }
+
+  const selectSource = (next) => {
+    for (const input of sourceInputs) input.checked = input.value === next
+    setSource(next)
   }
 
   const seek = (seconds) => {
@@ -668,9 +757,9 @@ function createPlayer(card) {
   for (const input of sourceInputs) {
     input.addEventListener('change', () => setSource(input.value))
   }
-  downloadBtn.addEventListener('click', () => {
-    const modelShort = take.model?.short || activeModel.short
-    const suffix = source === 'raw' ? 'original' : `trill-${modelShort}`
+  dom.downloadBtn.addEventListener('click', () => {
+    dom.moreMenu.hidePopover()
+    const suffix = source === 'raw' ? 'original' : `trill-${source}`
     downloadBlob(encodeWav(take[source], SAMPLE_RATE), `${take.name}-${suffix}.wav`)
   })
   canvas.addEventListener('pointerdown', (event) => {
@@ -679,6 +768,10 @@ function createPlayer(card) {
     resumeAfterDrag = playing
     pause()
     canvas.setPointerCapture(event.pointerId)
+    // Clicking a waveform listens to that waveform.
+    const bounds = canvas.getBoundingClientRect()
+    const lane = Math.floor(((event.clientY - bounds.top) / bounds.height) * TRACKS.length)
+    selectSource(TRACKS[Math.max(0, Math.min(TRACKS.length - 1, lane))])
     scrub(event)
   })
   canvas.addEventListener('pointermove', (event) => {
@@ -703,33 +796,37 @@ function createPlayer(card) {
     get loaded() {
       return take !== null
     },
-    load({ raw, clean, name, model }) {
+    load(next) {
       pause()
       const ctx = getPlaybackContext()
-      const length = Math.min(raw.length, clean.length)
+      const length = Math.min(next.raw.length, next.standard.length, next.preview.length, next.far?.length ?? Infinity)
       const buffers = {}
-      for (const [track, samples] of [['raw', raw], ['clean', clean]]) {
+      for (const track of TRACKS) {
         buffers[track] = ctx.createBuffer(1, length, SAMPLE_RATE)
-        buffers[track].copyToChannel(samples.subarray(0, length), 0)
+        buffers[track].copyToChannel(next[track].subarray(0, length), 0)
       }
-      take = { raw, clean, name, model, buffers, duration: length / SAMPLE_RATE }
+      take = { ...next, buffers, duration: length / SAMPLE_RATE }
       position = 0
       peaks = null
       timeText.textContent = ''
+      for (const input of sourceInputs) input.disabled = false
       canvas.tabIndex = 0
       canvas.setAttribute('role', 'slider')
       canvas.setAttribute('aria-label', 'Playback position')
       canvas.setAttribute('aria-valuemin', '0')
       canvas.setAttribute('aria-valuemax', take.duration.toFixed(1))
-      setSource(source)
+      selectSource(next.source ?? source)
     },
     unload() {
       pause()
       take = null
       timeText.textContent = ''
+      for (const input of sourceInputs) input.disabled = true
       canvas.removeAttribute('tabindex')
-      canvas.removeAttribute('role')
-      setActiveTrack(card, 'both')
+      for (const name of ['role', 'aria-label', 'aria-valuemin', 'aria-valuemax', 'aria-valuenow', 'aria-valuetext']) {
+        canvas.removeAttribute(name)
+      }
+      setActiveTrack(card, 'all')
     },
   }
   return player
@@ -738,10 +835,11 @@ function createPlayer(card) {
 const player = createPlayer(dom.player)
 const canvas = dom.player.querySelector('canvas')
 const readout = dom.player.querySelector('[data-role="readout"]')
-const modelInputs = dom.modelTabs.querySelectorAll('input[type="radio"][name="model"]')
+const timeText = dom.player.querySelector('[data-role="time"]')
+const playBtn = dom.player.querySelector('[data-role="play"]')
+const standardLane = dom.player.querySelector('.lane[data-track="standard"]')
 
-let activeModel = MODELS[document.querySelector('#modelTabs input:checked')?.value] || MODELS.v5
-let noiseMode = document.querySelector('#noiseTabs input:checked').value
+let noiseMode = 'ac'
 let session = null
 let enrollSession = null
 let enrolledVoice = null
@@ -749,10 +847,11 @@ let enrollerPromise = null
 let currentTake = null
 let busy = false
 let reprocessRequest = 0
-let live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
+const emptyLive = () => ({ far: null, raw: [], clean: [], farPowers: [], rawPowers: [], cleanPowers: [] })
+let live = emptyLive()
 
 function activeEmbedding() {
-  return activeModel.supportsVoiceLock && enrolledVoice ? enrolledVoice.embedding : null
+  return enrolledVoice ? enrolledVoice.embedding : null
 }
 
 function getEnroller() {
@@ -771,96 +870,68 @@ function renderCard() {
     return
   }
   const count = barCount(canvas)
-  drawTracks(canvas, { raw: live.raw.slice(-count), clean: live.clean.slice(-count), count })
+  const raw = live.raw.slice(-count)
+  const clean = live.clean.slice(-count)
+  drawTracks(canvas, {
+    // Only Preview runs live, Standard is rendered once recording stops.
+    lanes: session ? [['raw', raw], ['preview', clean]] : TRACKS.map((track) => [track, []]),
+    // Live output trails the microphone by about one chunk.
+    kept: live.far ? keptPeaks({ far: live.far.slice(-count), raw, clean }, 1) : null,
+    count,
+  })
 }
 
-function readoutText(reductionDb, sampleKind = null) {
-  const parts = []
-  if (activeModel.experimental) {
-    parts.push(`${activeModel.label} (experimental)`)
-  }
-  if (activeEmbedding()) {
-    parts.push('Voice lock')
-  }
-  if (reductionDb >= 1) {
-    parts.push(`−${Math.round(reductionDb)} dB noise`)
-  }
-  if (sampleKind === 'restoration' && activeModel.id !== 'm3') {
-    parts.push('Try v6 M3 for restoration')
-  }
-  return parts.join(' · ')
+function readoutText(reductionDb, { hasFar = false } = {}) {
+  if (reductionDb < 1) return ''
+  return `−${Math.round(reductionDb)} dB ${hasFar ? 'echo' : 'noise'}`
 }
 
-function syncModelRadio() {
-  for (const input of modelInputs) {
-    input.checked = input.value === activeModel.id
+function setNoiseMode(mode) {
+  noiseMode = mode
+  for (const button of noiseButtons) {
+    const selected = button.dataset.noise === mode
+    button.setAttribute('aria-checked', String(selected))
+    if (selected) dom.noiseLabel.textContent = `Noise: ${button.textContent}`
   }
-}
-
-function updateModelUi() {
-  syncModelRadio()
-  dom.cleanTrackLabel.textContent = activeModel.label
-  dom.voiceBar.hidden = !activeModel.supportsVoiceLock
-  updateVoiceUi()
 }
 
 function updateVoiceUi() {
-  const enrolling = enrollSession !== null
-  dom.voiceDot.classList.toggle('enrolled', !enrolling && enrolledVoice !== null)
-  dom.voiceDot.classList.toggle('recording', enrolling)
-  dom.enrollDot.hidden = !enrolling
-  dom.enrollTimer.hidden = !enrolling
-  dom.enrollLabel.textContent = enrolling ? 'Stop' : enrolledVoice ? 'Re-enroll' : 'Enroll voice'
-  dom.clearVoiceBtn.hidden = enrolling || enrolledVoice === null
+  const locked = enrolledVoice !== null
+  dom.enrollStopBtn.hidden = enrollSession === null
+  dom.voiceBtn.setAttribute('aria-checked', String(locked))
+  dom.voiceStatus.hidden = !locked
+}
 
-  if (enrolling) {
-    dom.voiceStatus.textContent = 'Recording voice…'
-  } else if (enrolledVoice) {
-    dom.voiceStatus.textContent = `Voice lock: Enrolled (${enrolledVoice.detail})`
-  } else {
-    dom.voiceStatus.textContent = 'Voice lock: Off'
-  }
+function setEnrollCountdown(elapsed) {
+  dom.enrollTimer.textContent = String(Math.max(1, Math.ceil(ENROLL_MAX_SECONDS - elapsed)))
 }
 
 const sampleButtons = dom.samplesMenu.querySelectorAll('[data-sample]')
-
-function setModelControlsDisabled(disabled) {
-  for (const input of modelInputs) input.disabled = disabled
-}
-
-function setLoadingDisabled(disabled) {
-  dom.drop.disabled = disabled
-  dom.samplesBtn.disabled = disabled
-  setModelControlsDisabled(disabled)
-  dom.enrollBtn.disabled = disabled && !enrollSession
-  dom.enrollFileBtn.disabled = disabled
-  dom.clearVoiceBtn.disabled = disabled
-  dom.recordAgainBtn.disabled = disabled
-}
-
-function markSample(sample) {
-  dom.samplesLabel.textContent = 'Samples'
-  for (const button of sampleButtons) {
-    const selected = button.dataset.sample === sample
-    button.setAttribute('aria-checked', String(selected))
-    if (selected) dom.samplesLabel.textContent = button.textContent
-  }
-}
+const noiseButtons = dom.noiseMenu.querySelectorAll('[data-noise]')
 
 function setView(view) {
   const recording = view === 'recording'
+  const review = view === 'review'
   const isBusy = view === 'busy' || busy
-  dom.captureControls.hidden = view === 'review'
-  dom.reviewControls.hidden = view !== 'review'
-  dom.recordBtn.disabled = isBusy || enrollSession !== null
+  const locked = isBusy || enrollSession !== null
+  dom.recordBtn.disabled = locked
+  playBtn.disabled = locked
+  dom.samplesBtn.disabled = locked
+  dom.drop.disabled = recording || locked
+  dom.noiseBtn.disabled = locked
+  dom.recordAgainBtn.disabled = locked
+  dom.moreBtn.disabled = locked
   dom.recordLabel.textContent = recording ? 'Stop' : 'Record'
-  dom.recordTimer.hidden = !recording
-  setLoadingDisabled(recording || isBusy || enrollSession !== null)
-  if (recording) dom.recordTimer.textContent = formatTime(0)
-  // Allow clearing voice lock mid-recording on M2/M3
-  if (recording && !isBusy && enrolledVoice && activeModel.supportsVoiceLock) {
-    dom.clearVoiceBtn.disabled = false
-  }
+  readout.setAttribute('aria-live', recording ? 'off' : 'polite')
+  // Busy is brief: keep the layout of whichever view it interrupts.
+  if (view === 'busy') return
+  dom.recordBtn.hidden = review
+  dom.samplesBtn.hidden = review || recording
+  dom.noiseBtn.hidden = !recording
+  playBtn.hidden = !review
+  dom.reviewActions.hidden = !review
+  dom.drop.hidden = review || recording
+  standardLane.hidden = recording
 }
 
 function describeMicError(error) {
@@ -893,7 +964,14 @@ async function openMicrophone() {
   }
 }
 
-function closeSession({ context, stream, worklet, recorder, injector }) {
+function closeSession({ context, stream, worklet, recorder, injector, farSource, farGain }) {
+  if (farSource) {
+    try {
+      farSource.stop()
+    } catch {}
+    farSource.disconnect()
+  }
+  if (farGain) farGain.disconnect()
   if (recorder) {
     recorder.port.postMessage({ type: 'dispose' })
     recorder.disconnect()
@@ -909,7 +987,11 @@ function closeSession({ context, stream, worklet, recorder, injector }) {
   if (context) void context.close()
 }
 
-function onRecordedChunk(raw, clean) {
+function onRecordedChunk(raw, clean, far = null) {
+  if (far && live.far) {
+    live.far.push(peakOf(far, 0, far.length))
+    live.farPowers.push(powerOf(far, 0, far.length))
+  }
   live.raw.push(peakOf(raw, 0, raw.length))
   live.clean.push(peakOf(clean, 0, clean.length))
   live.rawPowers.push(powerOf(raw, 0, raw.length))
@@ -917,14 +999,26 @@ function onRecordedChunk(raw, clean) {
   renderCard()
 
   const elapsed = formatTime((session.rawChunks.length * raw.length) / SAMPLE_RATE)
-  if (dom.recordTimer.textContent === elapsed) return
-  dom.recordTimer.textContent = elapsed
-  readout.textContent = readoutText(
-    noiseReductionDb(
-      live.rawPowers.slice(-LIVE_NOISE_WINDOW - 1, -1),
-      live.cleanPowers.slice(-LIVE_NOISE_WINDOW),
-    ),
-  )
+  if (timeText.textContent === elapsed) return
+  timeText.textContent = elapsed
+  if (session.usedEcho && live.far) {
+    readout.textContent = readoutText(
+      echoReductionDb(
+        live.rawPowers.slice(-LIVE_NOISE_WINDOW - 1, -1),
+        live.cleanPowers.slice(-LIVE_NOISE_WINDOW),
+        live.farPowers.slice(-LIVE_NOISE_WINDOW - 1, -1),
+        { skipFrames: 0 },
+      ),
+      { hasFar: true },
+    )
+  } else {
+    readout.textContent = readoutText(
+      noiseReductionDb(
+        live.rawPowers.slice(-LIVE_NOISE_WINDOW - 1, -1),
+        live.cleanPowers.slice(-LIVE_NOISE_WINDOW),
+      ),
+    )
+  }
 }
 
 async function startRecording() {
@@ -932,11 +1026,14 @@ async function startRecording() {
   busy = true
   setError('')
   player.pause()
-  setView(player.loaded ? 'review' : 'busy')
-  setLoadingDisabled(true)
+  setView('busy')
 
-  const next = { rawChunks: [], cleanChunks: [] }
+  const next = { rawChunks: [], cleanChunks: [], farChunks: [], usedEcho: false }
   try {
+    // Load echo reference before requesting microphone so a fetch failure never leaks a stream.
+    const echoRefPcm = await (noiseMode === 'echo'
+      ? getLiveEchoReference()
+      : getLiveEchoReference().catch(() => null))
     next.stream = await openMicrophone()
     const AudioCtx = window.AudioContext || window.webkitAudioContext
     const context = new AudioCtx({ sampleRate: SAMPLE_RATE })
@@ -950,8 +1047,9 @@ async function startRecording() {
       context.audioWorklet.addModule(RECORDER_WORKLET_URL),
       createTrillWorklet(context, {
         baseUrl: ASSETS_BASE_URL,
-        weightsFile: activeModel.weightsFile,
+        weightsFile: MODELS.preview.weightsFile,
         speakerEmbedding: activeEmbedding(),
+        enableAec: true,
         bypassUntilReady: false,
       }),
     ])
@@ -959,12 +1057,15 @@ async function startRecording() {
     await worklet.ready
 
     next.recorder = new AudioWorkletNode(context, RECORDER_PROCESSOR_NAME, {
-      numberOfInputs: 2,
+      numberOfInputs: 3,
       numberOfOutputs: 1,
       outputChannelCount: [1],
+      processorOptions: { recordFar: true },
     })
     next.injector = createNoiseInjector(context)
-    next.injector.setMode(noiseMode)
+    const echoActive = noiseMode === 'echo'
+    next.usedEcho = echoActive
+    next.injector.setMode(echoActive ? 'off' : noiseMode)
 
     const rawBus = context.createGain()
     rawBus.channelCount = 1
@@ -975,31 +1076,49 @@ async function startRecording() {
     const voiceSamples = new Float32Array(voiceMeter.fftSize)
     microphone.connect(voiceMeter)
     next.injector.output.connect(rawBus)
-    rawBus.connect(worklet.node)
+    rawBus.connect(worklet.node, 0, 0)
     rawBus.connect(next.recorder, 0, 0)
     worklet.node.connect(next.recorder, 0, 1)
     next.recorder.connect(context.destination)
 
+    if (echoRefPcm) {
+      const farBuffer = context.createBuffer(1, echoRefPcm.length, SAMPLE_RATE)
+      farBuffer.copyToChannel(echoRefPcm, 0)
+      const farSource = context.createBufferSource()
+      farSource.buffer = farBuffer
+      farSource.loop = true
+      const farGain = context.createGain()
+      farGain.gain.value = echoActive ? LIVE_ECHO_GAIN : 0
+      farSource.connect(farGain)
+      farGain.connect(context.destination)
+      farGain.connect(worklet.node, 0, 1)
+      farGain.connect(next.recorder, 0, 2)
+      farSource.start()
+      next.farSource = farSource
+      next.farGain = farGain
+    }
+
     next.recorder.port.onmessage = (event) => {
       if (event.data?.type !== 'chunk') return
-      const { raw, clean } = event.data
+      const { raw, clean, far } = event.data
       next.rawChunks.push(raw)
       next.cleanChunks.push(clean)
+      if (far) next.farChunks.push(far)
       if (session !== next) return
       voiceMeter.getFloatTimeDomainData(voiceSamples)
       next.injector.followVoice(Math.sqrt(powerOf(voiceSamples, 0, voiceSamples.length)))
-      onRecordedChunk(raw, clean)
+      onRecordedChunk(raw, clean, far || null)
     }
     for (const track of next.stream.getTracks()) track.onended = () => void stopRecording()
 
-    const refocus = document.activeElement === document.body || document.activeElement === dom.recordAgainBtn
+    const refocus = document.activeElement === document.body
     busy = false
     session = next
     currentTake = null
-    live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
+    live = { ...emptyLive(), far: echoActive ? [] : null }
     player.unload()
-    markSample(null)
-    readout.textContent = readoutText(0)
+    readout.textContent = ''
+    timeText.textContent = formatTime(0)
     setView('recording')
     if (refocus) dom.recordBtn.focus({ preventScroll: true })
     renderCard()
@@ -1017,7 +1136,6 @@ async function stopRecording() {
   if (!session || busy) return
   busy = true
   const finished = session
-  session = null
   setView('busy')
 
   await new Promise((resolve) => {
@@ -1032,42 +1150,71 @@ async function stopRecording() {
     finished.recorder.port.postMessage({ type: 'stop' })
   })
   closeSession(finished)
-  busy = false
 
   const raw = concatChunks(finished.rawChunks)
   const clean = concatChunks(finished.cleanChunks)
-  const usable = Math.min(raw.length, clean.length) - WORKLET_DELAY_SAMPLES
+  const far = finished.usedEcho && finished.farChunks.length > 0 ? concatChunks(finished.farChunks) : null
+  const usable = Math.min(raw.length, clean.length, far ? far.length : Infinity) - WORKLET_DELAY_SAMPLES
   if (usable < SAMPLE_RATE / 10) {
-    live = { raw: [], clean: [], rawPowers: [], cleanPowers: [] }
-    setView('idle')
-    renderCard()
+    busy = false
+    session = null
+    clearPlayer()
     setError('Too short. Record at least a second.')
     return
   }
 
   const take = {
     raw: raw.subarray(0, usable),
-    clean: clean.subarray(WORKLET_DELAY_SAMPLES, WORKLET_DELAY_SAMPLES + usable),
+    preview: clean.subarray(WORKLET_DELAY_SAMPLES, WORKLET_DELAY_SAMPLES + usable),
+    far: far ? far.subarray(0, usable) : null,
+    name: 'recording',
+    source: 'preview',
   }
-  showTake({ ...take, name: 'recording', model: activeModel })
+  readout.textContent = 'Processing'
+  try {
+    take.standard = await processSamples(take.raw, MODELS.standard)
+    busy = false
+    session = null
+    showTake(take)
+  } catch (error) {
+    busy = false
+    session = null
+    clearPlayer()
+    setError(error.message || 'Couldn’t process that recording.')
+  }
+}
+
+function clearPlayer() {
+  player.unload()
+  currentTake = null
+  live = emptyLive()
+  readout.textContent = ''
+  setView('idle')
+  renderCard()
+}
+
+function takeReadout(take, track) {
+  // Restoration clips are about what comes back, not how much noise goes.
+  if (track === 'raw' || take.kind === 'restoration') return ''
+  if (!take.far) return readoutText(noiseReductionDb(framePowers(take.raw), framePowers(take[track])))
+  // Standard has no echo canceller, so a figure would only measure its noise filter.
+  if (track === 'standard') return ''
+  return readoutText(
+    echoReductionDb(framePowers(take.raw), framePowers(take[track]), framePowers(take.far)),
+    { hasFar: true },
+  )
 }
 
 function showTake(take, { focusPlay = true } = {}) {
-  const stamped = take.model ? take : { ...take, model: activeModel }
-  currentTake = stamped
+  currentTake = take
+  take.readouts = Object.fromEntries(TRACKS.map((track) => [track, takeReadout(take, track)]))
   setView('review')
-  player.load(stamped)
-  markSample(stamped.sample)
-  readout.textContent = readoutText(
-    noiseReductionDb(framePowers(stamped.raw), framePowers(stamped.clean)),
-    stamped.kind,
-  )
-  if (focusPlay) {
-    dom.reviewControls.querySelector('[data-role="play"]').focus({ preventScroll: true })
-  }
+  player.load(take)
+  if (focusPlay) playBtn.focus({ preventScroll: true })
 }
 
-async function reprocessCurrentTake({ prevModel = activeModel, prevVoice = enrolledVoice, restoreModelFocus = false } = {}) {
+// Only Preview knows voices, so a voice change re-renders that track alone.
+async function reprocessCurrentTake(prevVoice) {
   if (!currentTake || busy || session || enrollSession) return
   const snapshot = currentTake
   const request = (reprocessRequest += 1)
@@ -1075,33 +1222,21 @@ async function reprocessCurrentTake({ prevModel = activeModel, prevVoice = enrol
   setError('')
   player.pause()
   setView('review')
-  readout.textContent = `Processing with ${activeModel.label}…`
+  const prevReadout = readout.textContent
+  readout.textContent = 'Processing'
   try {
-    const clean = await processSamples(snapshot.raw, activeModel, activeEmbedding())
-    if (request !== reprocessRequest || currentTake !== snapshot) return
+    const preview = await processSamples(snapshot.raw, MODELS.preview, activeEmbedding(), snapshot.far)
+    if (request !== reprocessRequest) return
     busy = false
-    showTake({ ...snapshot, clean, model: activeModel }, { focusPlay: false })
+    showTake({ ...snapshot, preview, source: 'preview' }, { focusPlay: false })
   } catch (error) {
     if (request !== reprocessRequest) return
     busy = false
-    activeModel = prevModel
     enrolledVoice = prevVoice
-    updateModelUi()
+    updateVoiceUi()
+    readout.textContent = prevReadout
     setView('review')
-    readout.textContent = readoutText(
-      noiseReductionDb(framePowers(snapshot.raw), framePowers(snapshot.clean)),
-      snapshot.kind,
-    )
-    setError(error.message || 'Couldn’t switch model.')
-  } finally {
-    if (request === reprocessRequest) {
-      busy = false
-      setView(player.loaded ? 'review' : 'idle')
-      if (restoreModelFocus) {
-        const checked = dom.modelTabs.querySelector('input:checked')
-        checked?.focus({ preventScroll: true })
-      }
-    }
+    setError(error.message || 'Couldn’t switch voice.')
   }
 }
 
@@ -1111,7 +1246,6 @@ async function startVoiceEnrollment() {
   setError('')
   player.pause()
   setView(player.loaded ? 'review' : 'busy')
-  dom.voiceStatus.textContent = 'Preparing voice enrollment…'
 
   const next = { chunks: [], autoStopTimer: 0 }
   try {
@@ -1141,7 +1275,7 @@ async function startVoiceEnrollment() {
       next.chunks.push(event.data.raw)
       if (enrollSession !== next) return
       const sec = next.chunks.reduce((a, c) => a + c.length, 0) / SAMPLE_RATE
-      dom.enrollTimer.textContent = formatTime(sec)
+      setEnrollCountdown(sec)
       if (sec >= ENROLL_MAX_SECONDS) {
         void stopVoiceEnrollment()
       }
@@ -1150,10 +1284,10 @@ async function startVoiceEnrollment() {
 
     busy = false
     enrollSession = next
-    dom.enrollTimer.textContent = formatTime(0)
+    setEnrollCountdown(0)
     updateVoiceUi()
     setView(player.loaded ? 'review' : 'idle')
-    dom.enrollBtn.disabled = false
+    if (document.activeElement === document.body) dom.enrollStopBtn.focus({ preventScroll: true })
     next.recorder.port.postMessage({ type: 'start' })
     next.autoStopTimer = setTimeout(() => void stopVoiceEnrollment(), (ENROLL_MAX_SECONDS + 0.5) * 1000)
   } catch (error) {
@@ -1173,7 +1307,7 @@ async function stopVoiceEnrollment() {
   enrollSession = null
   clearTimeout(finished.autoStopTimer)
   setView(player.loaded ? 'review' : 'busy')
-  dom.voiceStatus.textContent = 'Enrolling voice…'
+  updateVoiceUi()
 
   await new Promise((resolve) => {
     const fallback = setTimeout(resolve, 250)
@@ -1193,16 +1327,11 @@ async function stopVoiceEnrollment() {
     const pcm = concatChunks(finished.chunks)
     const enroller = await getEnroller()
     const embedding = enroller.enroll(pcm)
-    enrolledVoice = {
-      embedding,
-      detail: `${(pcm.length / SAMPLE_RATE).toFixed(1)}s mic`,
-    }
+    enrolledVoice = { embedding }
     busy = false
     updateVoiceUi()
     setView(player.loaded ? 'review' : 'idle')
-    if (currentTake && activeModel.supportsVoiceLock) {
-      await reprocessCurrentTake({ prevModel: activeModel, prevVoice })
-    }
+    await reprocessCurrentTake(prevVoice)
   } catch (error) {
     busy = false
     updateVoiceUi()
@@ -1211,98 +1340,57 @@ async function stopVoiceEnrollment() {
   }
 }
 
-async function enrollVoiceFromFile(file) {
-  if (!file || busy || session || enrollSession) return
-  busy = true
-  setError('')
-  player.pause()
-  setView(player.loaded ? 'review' : 'busy')
-  dom.voiceStatus.textContent = 'Enrolling voice…'
-
-  const prevVoice = enrolledVoice
-  try {
-    const [pcmFull, enroller] = await Promise.all([
-      file.arrayBuffer().then(decodeTo48kMono),
-      getEnroller(),
-    ])
-    const pcm = pcmFull.length > ENROLL_FILE_MAX_SAMPLES
-      ? pcmFull.subarray(0, ENROLL_FILE_MAX_SAMPLES)
-      : pcmFull
-    const embedding = enroller.enroll(pcm)
-    const label = file.name.replace(/\.[^.]+$/, '').slice(0, 24) || 'file'
-    enrolledVoice = { embedding, detail: label }
-    busy = false
-    updateVoiceUi()
-    setView(player.loaded ? 'review' : 'idle')
-    if (currentTake && activeModel.supportsVoiceLock) {
-      await reprocessCurrentTake({ prevModel: activeModel, prevVoice })
-    }
-  } catch (error) {
-    busy = false
-    updateVoiceUi()
-    setView(player.loaded ? 'review' : 'idle')
-    setError(error.message || `Couldn’t enroll voice from ${file.name}.`)
-  }
-}
-
 async function clearVoiceEnrollment() {
   if (!enrolledVoice || busy || enrollSession) return
   const prevVoice = enrolledVoice
   enrolledVoice = null
   updateVoiceUi()
-  if (session?.worklet && activeModel.supportsVoiceLock) {
-    const activeSession = session
-    dom.clearVoiceBtn.disabled = true
-    try {
-      await activeSession.worklet.setSpeakerEmbedding(null)
-    } catch (error) {
-      if (session === activeSession) {
-        enrolledVoice = prevVoice
-        updateVoiceUi()
-        setError(error.message || 'Couldn’t clear voice lock.')
-      }
-    } finally {
-      if (session === activeSession) {
-        setView('recording')
-      }
-    }
-    return
-  }
-  if (currentTake && activeModel.supportsVoiceLock) {
-    await reprocessCurrentTake({ prevModel: activeModel, prevVoice })
-  }
+  await reprocessCurrentTake(prevVoice)
 }
 
-const dropPrompt = dom.dropText.textContent
-
-async function loadAudio({ read, label, name, sample, kind }) {
-  if (busy || session || enrollSession || dom.drop.disabled) return
+async function loadAudio({ read, label, name, kind }) {
+  if (busy || session || enrollSession) return
   const request = (reprocessRequest += 1)
   busy = true
   setError('')
   player.pause()
-  dom.dropText.textContent = 'Processing'
+  const prevReadout = readout.textContent
+  readout.textContent = 'Processing'
   setView(player.loaded ? 'review' : 'busy')
 
   try {
-    const raw = await read()
-      .then(decodeTo48kMono)
-      .catch(() => {
-        throw new Error(`Couldn’t read ${label}.`)
-      })
-    const clean = await processSamples(raw, activeModel, activeEmbedding())
+    let raw
+    let far = null
+    if (kind === 'aec') {
+      const pair = await read()
+        .then(decodeTo48kStereoPair)
+        .catch(() => {
+          throw new Error(`Couldn’t read ${label}.`)
+        })
+      raw = pair.mic
+      far = pair.farEnd
+    } else {
+      raw = await read()
+        .then(decodeTo48kMono)
+        .catch(() => {
+          throw new Error(`Couldn’t read ${label}.`)
+        })
+    }
+    const standard = await processSamples(raw, MODELS.standard)
+    const preview = await processSamples(raw, MODELS.preview, activeEmbedding(), far)
     if (request !== reprocessRequest) return
     busy = false
-    showTake({ raw, clean, name, sample, kind, model: activeModel })
+    // Open on the version made for this kind of clip.
+    showTake({ raw, standard, preview, far, name, kind, source: kind ? 'preview' : 'standard' })
   } catch (error) {
     if (request !== reprocessRequest) return
     busy = false
+    readout.textContent = prevReadout
     setView(player.loaded ? 'review' : 'idle')
     setError(error.message || 'Couldn’t process that file.')
   } finally {
     if (request === reprocessRequest) {
       busy = false
-      dom.dropText.textContent = dropPrompt
       setView(player.loaded ? 'review' : 'idle')
     }
   }
@@ -1329,13 +1417,17 @@ function processSample(button) {
     },
     label: `the ${button.textContent} sample`,
     name: sample,
-    sample,
     kind,
   })
 }
 
 function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme
+  const root = document.documentElement
+  // Swap colours in one frame: fading buttons would lag behind the page.
+  root.classList.add('theme-switching')
+  root.dataset.theme = theme
+  getComputedStyle(dom.recordBtn).backgroundColor
+  requestAnimationFrame(() => root.classList.remove('theme-switching'))
   const dark = theme === 'dark'
   dom.themeToggle.setAttribute('aria-label', dark ? 'Use light theme' : 'Use dark theme')
   dom.themeToggle.querySelector('use').setAttribute('href', dark ? '#icon-sun' : '#icon-moon')
@@ -1360,71 +1452,93 @@ dom.themeToggle.addEventListener('click', () => {
 
 dom.recordBtn.addEventListener('click', () => void (session ? stopRecording() : startRecording()))
 dom.recordAgainBtn.addEventListener('click', () => void startRecording())
+dom.moreSamplesBtn.addEventListener('click', () => {
+  dom.moreMenu.hidePopover()
+  dom.samplesMenu.showPopover()
+})
+dom.openFileBtn.addEventListener('click', () => {
+  dom.moreMenu.hidePopover()
+  dom.fileInput.click()
+})
 
-dom.modelTabs.addEventListener('change', (event) => {
-  const next = MODELS[event.target.value]
-  if (!next || next === activeModel) return
-  if (busy || session || enrollSession) {
-    syncModelRadio()
-    return
+dom.voiceBtn.addEventListener('click', () => {
+  dom.moreMenu.hidePopover()
+  void (enrolledVoice ? clearVoiceEnrollment() : startVoiceEnrollment())
+})
+dom.enrollStopBtn.addEventListener('click', () => void stopVoiceEnrollment())
+
+function changeNoise(mode) {
+  setNoiseMode(mode)
+  if (!session) return
+  const echoActive = noiseMode === 'echo'
+  session.injector.setMode(echoActive ? 'off' : noiseMode)
+  if (session.farGain) {
+    const now = session.context.currentTime
+    session.farGain.gain.setTargetAtTime(echoActive ? LIVE_ECHO_GAIN : 0, now, 0.025)
   }
-  const prevModel = activeModel
-  activeModel = next
-  updateModelUi()
-  if (currentTake) {
-    void reprocessCurrentTake({ prevModel, prevVoice: enrolledVoice, restoreModelFocus: true })
-  } else {
-    readout.textContent = readoutText(0)
+  if (echoActive && !session.usedEcho) {
+    session.usedEcho = true
+    live.far = new Array(live.raw.length).fill(0)
+    live.farPowers = new Array(live.rawPowers.length).fill(0)
+    renderCard()
   }
-})
+}
 
-dom.enrollBtn.addEventListener('click', () => {
-  void (enrollSession ? stopVoiceEnrollment() : startVoiceEnrollment())
-})
-dom.enrollFileBtn.addEventListener('click', () => dom.enrollFileInput.click())
-dom.enrollFileInput.addEventListener('change', () => {
-  const file = dom.enrollFileInput.files[0]
-  dom.enrollFileInput.value = ''
-  void enrollVoiceFromFile(file)
-})
-dom.clearVoiceBtn.addEventListener('click', () => void clearVoiceEnrollment())
-
-dom.noiseTabs.addEventListener('change', (event) => {
-  noiseMode = event.target.value
-  if (session) session.injector.setMode(noiseMode)
-})
-
+for (const button of noiseButtons) {
+  button.addEventListener('click', () => {
+    dom.noiseMenu.hidePopover()
+    changeNoise(button.dataset.noise)
+  })
+}
 for (const button of sampleButtons) {
   button.addEventListener('click', () => {
     dom.samplesMenu.hidePopover()
     processSample(button)
   })
 }
-dom.samplesMenu.addEventListener('beforetoggle', (event) => {
-  if (event.newState !== 'open') return
-  const trigger = dom.samplesBtn.getBoundingClientRect()
-  dom.samplesMenu.style.top = `${trigger.bottom + window.scrollY + 4}px`
-  dom.samplesMenu.style.right = `${document.documentElement.clientWidth - trigger.right}px`
-})
-dom.samplesMenu.addEventListener('toggle', (event) => {
-  if (event.newState !== 'open') return
-  const selected = dom.samplesMenu.querySelector('[aria-checked="true"]')
-  ;(selected || sampleButtons[0]).focus()
-})
-dom.samplesMenu.addEventListener('keydown', (event) => {
-  const current = [...sampleButtons].indexOf(document.activeElement)
-  const last = sampleButtons.length - 1
-  const targets = {
-    ArrowDown: current === last ? 0 : current + 1,
-    ArrowUp: current <= 0 ? last : current - 1,
-    Home: 0,
-    End: last,
-  }
-  if (event.key === 'Tab') dom.samplesMenu.hidePopover()
-  if (!(event.key in targets)) return
-  event.preventDefault()
-  sampleButtons[targets[event.key]].focus()
-})
+function setupMenu(menu, getAnchor, allItems) {
+  const visibleItems = () => [...allItems].filter((item) => !item.hidden)
+  menu.addEventListener('beforetoggle', (event) => {
+    if (event.newState !== 'open') return
+    const { trigger, align } = getAnchor()
+    const bounds = trigger.getBoundingClientRect()
+    menu.style.top = `${bounds.bottom + window.scrollY + 4}px`
+    const viewport = document.documentElement.clientWidth
+    const inset = align === 'left' ? bounds.left : viewport - bounds.right
+    menu.style[align === 'left' ? 'right' : 'left'] = 'auto'
+    menu.style[align] = `${Math.max(0, Math.min(inset, viewport - MENU_WIDTH - 16))}px`
+  })
+  menu.addEventListener('toggle', (event) => {
+    if (event.newState !== 'open') return
+    const selected = menu.querySelector('[role="menuitemradio"][aria-checked="true"]')
+    ;(selected || visibleItems()[0]).focus()
+  })
+  menu.addEventListener('keydown', (event) => {
+    const items = visibleItems()
+    const current = items.indexOf(document.activeElement)
+    const last = items.length - 1
+    const targets = {
+      ArrowDown: current === last ? 0 : current + 1,
+      ArrowUp: current <= 0 ? last : current - 1,
+      Home: 0,
+      End: last,
+    }
+    if (event.key === 'Tab') menu.hidePopover()
+    if (!(event.key in targets)) return
+    event.preventDefault()
+    items[targets[event.key]].focus()
+  })
+}
+
+const underMore = { trigger: dom.moreBtn, align: 'right' }
+setupMenu(dom.noiseMenu, () => ({ trigger: dom.noiseBtn, align: 'left' }), noiseButtons)
+// With a clip loaded, Samples lives under the More button.
+setupMenu(
+  dom.samplesMenu,
+  () => (dom.samplesBtn.hidden ? underMore : { trigger: dom.samplesBtn, align: 'left' }),
+  sampleButtons,
+)
+setupMenu(dom.moreMenu, () => underMore, dom.moreMenu.querySelectorAll('button'))
 
 dom.drop.addEventListener('click', () => dom.fileInput.click())
 dom.fileInput.addEventListener('change', () => {
@@ -1446,6 +1560,6 @@ window.addEventListener('drop', (event) => {
 
 new ResizeObserver(renderCard).observe(canvas)
 
-setActiveTrack(dom.player, 'both')
-updateModelUi()
+setActiveTrack(dom.player, 'all')
+updateVoiceUi()
 applyTheme(readSavedTheme())

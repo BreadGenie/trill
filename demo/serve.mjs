@@ -20,6 +20,7 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
   '.mp3': 'audio/mpeg',
 }
 

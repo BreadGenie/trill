@@ -18,4 +18,13 @@ Each clip is derived from public-domain LibriVox speech readings and CC0 Freesou
 | `phone.mp3` | The First Atlantic Flight | G.711 μ-law 8 kHz telephony round-trip (4 kHz cutoff) | Bandwidth extension (8 → 48 kHz) |
 | `clipped.wav` | How to Design Airports | Hard clipping at 24% peak (lossless 16-bit PCM WAV) | Pre-DF3 declipping |
 
+## Echo cancellation samples
+
+Lossless 48 kHz stereo FLAC pairs: left channel = microphone input (near-end voice + delayed, reverberant, nonlinearly distorted laptop speaker echo), right channel = clean far-end speaker reference.
+
+| Clip | Far-end speaker (LibriVox) | Near-end speaker (LibriVox) | Acoustic path |
+| --- | --- | --- | --- |
+| `echo-far.flac` | Surrealism in 1942 | *(silent)* | 55 ms delay, 160 Hz HPF + soft-clipped speaker, 140 ms room RIR |
+| `echo-doubletalk.flac` | Surrealism in 1942 | Phantom Butterflies | 65 ms delay, 160 Hz HPF + soft-clipped speaker, 140 ms room RIR, +2 dB SER double-talk |
+
 All readings come from LibriVox's [Short Nonfiction Collection, Vol. 105](https://archive.org/details/snf105_2504_librivox).
